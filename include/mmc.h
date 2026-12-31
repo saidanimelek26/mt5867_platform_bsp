@@ -1,0 +1,29 @@
+#ifndef MT5867_MMC_H
+#define MT5867_MMC_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "mt5867_partitions.h"
+
+#define MMC_BLOCK_SIZE 512U
+
+typedef struct {
+    const char *name;
+    int (*read_blocks)(uint32_t lba, uint32_t count, void *buf);
+    int (*write_blocks)(uint32_t lba, uint32_t count, const void *buf);
+    uint32_t total_blocks;
+    int initialized;
+} mmc_dev_t;
+
+void                        mmc_init(void);
+int                         mmc_probe_fcie(void);
+int                         mmc_attach_ramdisk(uint32_t base_addr, uint32_t size_bytes);
+const mmc_dev_t            *mmc_get_dev(void);
+const mt5867_part_entry_t  *mmc_find_part(const char *name, uint32_t *out_lba_start);
+int                         mmc_read(uint32_t lba, uint32_t count, void *buf);
+int                         mmc_write(uint32_t lba, uint32_t count, const void *buf);
+int                         mmc_read_part(const char *name, uint32_t offset, uint32_t len, void *buf);
+int                         mmc_write_part(const char *name, uint32_t offset, uint32_t len, const void *buf);
+void                        mmc_print_parts(void);
+
+#endif /* MT5867_MMC_H */
