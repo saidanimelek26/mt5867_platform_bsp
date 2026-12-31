@@ -168,6 +168,7 @@ class VirtualFCIE:
         self.last_cmd = 0
         self.last_arg = 0
         self.cmds_seen = []
+        self.miu_dma_addrs = []
 
     def put_part_data(self, lba, data):
         off = lba * 512
@@ -193,6 +194,9 @@ class VirtualFCIE:
         if off == 0x00:
             cur = self.regs.get(0x00, 0)
             self.regs[0x00] = cur & (~val & 0xFFFF)
+            return
+        if off == 0xFC:
+            self.regs[0xFC] = (val & 1) | (0x0000 if (val & 1) else 0x000E)
             return
         if 0x80 <= off < 0xC0:
             idx = (off - 0x80) >> 2
@@ -244,22 +248,24 @@ class VirtualFCIE:
         if sd_ctrl & 0x08:
             dma_addr = (self.regs.get(0x10, 0) << 16) | self.regs.get(0x0C, 0)
             dma_len = (self.regs.get(0x18, 0) << 16) | self.regs.get(0x14, 0)
+            self.miu_dma_addrs.append(dma_addr)
+            cpu_addr = (dma_addr + 0x20000000) if dma_addr < 0x20000000 else dma_addr
             if self.last_cmd == 8 and (sd_ctrl & 0x10) == 0:
-                uc.mem_write(dma_addr, bytes(self.ext_csd[:dma_len]))
+                uc.mem_write(cpu_addr, bytes(self.ext_csd[:dma_len]))
             else:
                 lba = self.last_arg
                 off = lba * 512
                 if sd_ctrl & 0x10:
-                    data = bytes(uc.mem_read(dma_addr, dma_len))
+                    data = bytes(uc.mem_read(cpu_addr, dma_len))
                     if off + dma_len <= len(self.disk):
                         self.disk[off : off + dma_len] = data
                 else:
                     if off + dma_len <= len(self.disk):
-                        uc.mem_write(dma_addr, bytes(self.disk[off : off + dma_len]))
+                        uc.mem_write(cpu_addr, bytes(self.disk[off : off + dma_len]))
             evt |= 0x01
 
         self.regs[0x00] = evt
-        self.regs[0x34] = 0
+        self.regs[0x34] = 0x0010 if ((sd_ctrl & 0x04) and self.last_cmd == 1) else 0
         self.regs[0x30] = sd_ctrl & ~0x40
 
 
@@ -418,6 +424,12 @@ class MT5867BoardSim:
         self.miu_flush_count = 0
         self.ephy_writes = set()
         self.psci_calls = []
+        self.fcie_clk_writes = []
+        self.fcie_pll_writes = 0
+        self.fcie_mux_writes = set()
+        self.pm51_boot_key = 0
+        self.pm51_base_hi = 0
+        self.bootm_cpsr = 0
 
         self.emac_writes = {}
         self.emac_man_cmds = []
@@ -575,6 +587,16 @@ class MT5867BoardSim:
         elif address == 0x1F203114:
             if value & 1:
                 self.miu_flush_count += 1
+        elif address == 0x1F201790:
+            self.fcie_clk_writes.append(value & 0xFFFF)
+        elif address in (0x1F203D40, 0x1F203DB8):
+            self.fcie_mux_writes.add(address)
+        elif 0x1F247E00 <= address < 0x1F248000:
+            self.fcie_pll_writes += 1
+        elif address == 0x1F005CA8:
+            self.pm51_boot_key = value & 0xFFFF
+        elif address == 0x1F005700:
+            self.pm51_base_hi = value & 0xFFFF
         elif address in (0x1F204274, 0x1F204275, 0x1F006768, 0x1F00669D,
                          0x1F0066A1, 0x1F0066ED, 0x1F0064E4, 0x1F0067F8):
             self.ephy_writes.add(address)
@@ -632,6 +654,7 @@ class MT5867BoardSim:
             uc.reg_read(UC_ARM_REG_R1),
             uc.reg_read(UC_ARM_REG_R2),
         )
+        self.bootm_cpsr = uc.reg_read(UC_ARM_REG_CPSR)
         uc.emu_stop()
 
     def _wfi_hook(self, uc, address, size, user_data):

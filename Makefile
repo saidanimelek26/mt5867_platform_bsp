@@ -37,6 +37,7 @@ SRCS := arch/arm/start.S \
         common/net.c \
         common/xmodem.c \
         common/image.c \
+        common/boot.c \
         common/shell.c \
         board/mt5867/mt5867_board.c
 

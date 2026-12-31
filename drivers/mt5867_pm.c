@@ -43,6 +43,37 @@ void mt5867_pm51_set_enable(void)
     mmio_write32(MT5867_PM51_CTRL_REG, v | 0x20U);
 }
 
+void mt5867_pm51_boot(uint32_t miu_off)
+{
+    uint8_t v;
+
+    v = mt5867_riu_read8(0x2E53U);
+    mt5867_riu_write8(0x2E53U, (uint8_t)(v & 0xFEU));
+    v = mt5867_riu_read8(0x2E53U);
+    mt5867_riu_write8(0x2E53U, (uint8_t)(v & 0xEFU));
+
+    mt5867_riu_write8(0x0E24U, 0x00U);
+    mt5867_riu_write_bit(0x0E40U, 0x80U, 0);
+    mt5867_riu_write_bit(0x1018U, 0x08U, 0);
+    mt5867_riu_write_bit(0x2BA0U, 0x01U, 1);
+    mt5867_riu_write_bit(0x1018U, 0x02U, 0);
+    mt5867_riu_write_bit(0x1018U, 0x04U, 1);
+    mt5867_riu_write_bit(0x1018U, 0x01U, 0);
+
+    mt5867_riu_write16(0x100CU, 0x0000U);
+    mt5867_riu_write16(0x1008U, 0x0000U);
+    mt5867_riu_write16(0x100EU, 0xFFFFU);
+    mt5867_riu_write16(0x100AU, 0xFFFFU);
+    mt5867_riu_write16(0x2E54U, 0x829FU);
+    mt5867_riu_write16(0x2B80U, (uint16_t)(miu_off >> 16));
+
+    v = mt5867_riu_read8(0x2E53U);
+    mt5867_riu_write8(0x2E53U, (uint8_t)(v | 0x01U));
+    mt5867_mdelay(120U);
+    v = mt5867_riu_read8(0x2E53U);
+    mt5867_riu_write8(0x2E53U, (uint8_t)(v | 0x10U));
+}
+
 void mt5867_pm_dump(void)
 {
     uint16_t str_raw = mt5867_str_get_flag();

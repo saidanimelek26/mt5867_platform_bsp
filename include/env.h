@@ -13,6 +13,8 @@ int         env_bootargs_del(const char *key);
 void        env_print_all(void);
 int         env_save(uint32_t dst_addr);
 int         env_load(uint32_t src_addr);
+int         env_save_emmc(void);
+int         env_load_emmc(void);
 uint32_t    env_crc32(void);
 uint32_t    env_storage_addr(void);
 size_t      env_used_bytes(void);

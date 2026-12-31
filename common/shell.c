@@ -15,6 +15,7 @@
 #include "net.h"
 #include "xmodem.h"
 #include "image.h"
+#include "boot.h"
 
 static int g_should_quit;
 
@@ -642,6 +643,13 @@ static int cmd_fcie(int argc, const char *const argv[])
     } else if (strcmp(argv[1], "reset") == 0) {
         (void)mt5867_fcie_reset();
         kprintf("FCIE reset ok\n");
+    } else if (strcmp(argv[1], "pads") == 0) {
+        mt5867_fcie_pads_switch_bypass();
+        kprintf("FCIE pads bypass ok\n");
+    } else if (strcmp(argv[1], "clk") == 0 && argc >= 3) {
+        uint8_t p = (uint8_t)strtoul(argv[2], NULL, 0);
+        mt5867_fcie_clock_setting(p);
+        kprintf("FCIE clk=0x%02x ok\n", (uint32_t)p);
     } else if (strcmp(argv[1], "mask") == 0) {
         mt5867_fcie_mask_ctrl_bits();
         kprintf("FCIE ctrl=0x%04x\n", (uint32_t)mt5867_fcie_read_reg(MT5867_FCIE_CTRL_OFF));
@@ -672,6 +680,9 @@ static int cmd_mmc(int argc, const char *const argv[])
         mt5867_fcie_print_card_info();
     } else if (strcmp(argv[1], "part") == 0) {
         mmc_print_parts();
+    } else if (strcmp(argv[1], "rescan") == 0) {
+        int n = mmc_scan_parts();
+        kprintf("mmc rescan: %d live part(s) (table=%s)\n", n, mmc_part_table_type());
     } else if (strcmp(argv[1], "ramdisk") == 0 && argc >= 4) {
         uint32_t base = strtoul(argv[2], NULL, 0);
         uint32_t sz = strtoul(argv[3], NULL, 0);
@@ -716,6 +727,26 @@ static int cmd_mmc(int argc, const char *const argv[])
             return -1;
         }
         kprintf("mmc write.p %s 0x%x <- 0x%08x\n", part, len, addr);
+    } else if (strcmp(argv[1], "read.p.continue") == 0 && argc >= 6) {
+        uint32_t addr = strtoul(argv[2], NULL, 16);
+        const char *part = argv[3];
+        uint32_t blk_off = strtoul(argv[4], NULL, 16);
+        uint32_t len = strtoul(argv[5], NULL, 16);
+        if (mmc_read_part_continue(part, blk_off, len, (void *)(uintptr_t)addr) != 0) {
+            kprintf("mmc read.p.continue %s failed\n", part);
+            return -1;
+        }
+        kprintf("mmc read.p.continue %s +0x%x 0x%x -> 0x%08x\n", part, blk_off, len, addr);
+    } else if (strcmp(argv[1], "write.p.continue") == 0 && argc >= 6) {
+        uint32_t addr = strtoul(argv[2], NULL, 16);
+        const char *part = argv[3];
+        uint32_t blk_off = strtoul(argv[4], NULL, 16);
+        uint32_t len = strtoul(argv[5], NULL, 16);
+        if (mmc_write_part_continue(part, blk_off, len, (const void *)(uintptr_t)addr) != 0) {
+            kprintf("mmc write.p.continue %s failed\n", part);
+            return -1;
+        }
+        kprintf("mmc write.p.continue %s +0x%x 0x%x <- 0x%08x\n", part, blk_off, len, addr);
     } else if (strcmp(argv[1], "erase.p") == 0 && argc >= 3) {
         uint32_t blks = (argc >= 4) ? strtoul(argv[3], NULL, 0) : 16U;
         if (mmc_erase_part(argv[2], blks) != 0) {
@@ -1097,7 +1128,18 @@ static int cmd_setenv(int argc, const char *const argv[])
 
 static int cmd_saveenv(int argc, const char *const argv[])
 {
-    uint32_t dst = (argc >= 2) ? strtoul(argv[1], NULL, 16) : env_storage_addr();
+    uint32_t dst;
+    if (argc >= 2 && strcmp(argv[1], "mmc") == 0) {
+        if (env_save_emmc() != 0) {
+            kprintf("saveenv mmc failed\n");
+            return -1;
+        }
+        return 0;
+    }
+    if (argc < 2 && mmc_get_dev()->initialized && env_save_emmc() == 0) {
+        return 0;
+    }
+    dst = (argc >= 2) ? strtoul(argv[1], NULL, 16) : env_storage_addr();
     env_save(dst);
     kprintf("env saved @ 0x%08x crc=0x%08x\n", dst, env_crc32());
     return 0;
@@ -1107,6 +1149,13 @@ static int cmd_loadenv(int argc, const char *const argv[])
 {
     uint32_t src;
     if (argc < 2) return -1;
+    if (strcmp(argv[1], "mmc") == 0) {
+        if (env_load_emmc() != 0) {
+            kprintf("loadenv mmc failed\n");
+            return -1;
+        }
+        return 0;
+    }
     src = strtoul(argv[1], NULL, 16);
     if (env_load(src) != 0) {
         kprintf("bad env crc @ 0x%08x\n", src);
@@ -1191,6 +1240,28 @@ static int cmd_bootm(int argc, const char *const argv[])
     return android_boot_execute(addr, dry);
 }
 
+static int cmd_bootcheck(int argc, const char *const argv[])
+{
+    const char *part = NULL;
+    int dry = 0;
+    int i;
+
+    for (i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-n") == 0) {
+            dry = 1;
+        } else {
+            part = argv[i];
+        }
+    }
+    return mt5867_bootcheck(part, dry);
+}
+
+static int cmd_rtpm(int argc, const char *const argv[])
+{
+    (void)argc; (void)argv;
+    return mt5867_rtpm_load_and_start();
+}
+
 static int cmd_go(int argc, const char *const argv[])
 {
     uint32_t addr, rc;
@@ -1217,6 +1288,12 @@ static int cmd_fdt(int argc, const char *const argv[])
         uint32_t ird_s = (argc >= 5) ? strtoul(argv[4], NULL, 16) : 0U;
         uint32_t ird_e = (argc >= 6) ? strtoul(argv[5], NULL, 16) : 0U;
         return fdt_patch_chosen(addr, cap, env_get("bootargs"), ird_s, ird_e);
+    } else if (strcmp(argv[1], "mem") == 0 && argc >= 3) {
+        uint32_t addr = strtoul(argv[2], NULL, 16);
+        uint32_t cap = (argc >= 4) ? strtoul(argv[3], NULL, 16) : 0x10000U;
+        uint32_t base = (argc >= 5) ? strtoul(argv[4], NULL, 16) : (uint32_t)MT5867_KERNEL_POOL1_PHYS;
+        uint32_t size = (argc >= 6) ? strtoul(argv[5], NULL, 16) : (uint32_t)MT5867_KERNEL_POOL1_SIZE;
+        return fdt_add_memory_node(addr, cap, base, size);
     }
     return fdt_inspect(strtoul(argv[1], NULL, 16));
 }
@@ -1310,9 +1387,12 @@ static const shell_cmd_t g_cmds[] = {
     { "dc",        cmd_dc,        "Delete bootargs key" },
     { "run",       cmd_run,       "Run env command string" },
     { "source",    cmd_source,    "Run newline script from RAM <addr>" },
-    { "bootinfo",  cmd_bootinfo,  "Inspect Android boot header" },
+    { "bootinfo",  cmd_bootinfo,  "Inspect Android boot / uImage header" },
     { "mbootinfo", cmd_mbootinfo, "Inspect MBOOT chunk header" },
-    { "bootm",     cmd_bootm,     "Unpack & boot Android image (add -n for dry-run)" },
+    { "bootcheck", cmd_bootcheck, "Full OS boot flow [part] [-n]" },
+    { "boot",      cmd_bootcheck, "Alias for bootcheck" },
+    { "rtpm",      cmd_rtpm,      "Load RTPM partition and start PM51" },
+    { "bootm",     cmd_bootm,     "Unpack & boot Android/uImage (-n dry-run)" },
     { "go",        cmd_go,        "Jump to ARM32 payload" },
     { "fdt",       cmd_fdt,       "Inspect/list/patch DT_TABLE or FDT" },
     { "bootflag",  cmd_bootflag,  "Read wakeup flag" },

@@ -40,6 +40,35 @@ void mt5867_dma_sync_from_dev(uint32_t addr, uint32_t len)
     mt5867_miu_flush_pipe();
 }
 
+uint32_t mt5867_pa_to_miu_bus(uint32_t phys_addr)
+{
+    uint32_t off = phys_addr - 0x20000000UL;
+    if (off <= 0x3FFFFFFFUL) {
+        return off;
+    }
+    off = phys_addr - 0x60000000UL;
+    if (off <= 0x3FFFFFFFUL) {
+        return off;
+    }
+    off = phys_addr - 0xA0000000UL;
+    if (off <= 0x1FFFFFFFUL) {
+        return (phys_addr & 0x1FFFFFFFUL) | 0x80000000UL;
+    }
+    if (phys_addr >= 0xC0000000UL) {
+        return (phys_addr & 0x3FFFFFFFUL) | 0x80000000UL;
+    }
+    return phys_addr;
+}
+
+void mt5867_cleanup_before_linux(void)
+{
+    if ((cpu_read_sctlr() & 0x0004U) != 0U) {
+        v7_flush_dcache_all();
+    }
+    mt5867_miu_flush_pipe();
+    cpu_disable_caches_mmu();
+}
+
 uint16_t mt5867_get_chip_id(void)
 {
     return mt5867_riu_read16(MT5867_PM_TOP_CHIP_ID_RIU);

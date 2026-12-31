@@ -1,5 +1,7 @@
 #include "image.h"
+#include "env.h"
 #include "libc.h"
+#include "mt5867_mmap.h"
 #include "mt5867_drivers.h"
 
 #define FDT_BEGIN_NODE  1U
@@ -7,6 +9,12 @@
 #define FDT_PROP        3U
 #define FDT_NOP         4U
 #define FDT_END         9U
+
+#define ATAG_NONE       0x00000000UL
+#define ATAG_CORE       0x54410001UL
+#define ATAG_MEM        0x54410002UL
+#define ATAG_INITRD2    0x54420005UL
+#define ATAG_CMDLINE    0x54410009UL
 
 static uint32_t be32(uint32_t v)
 {
@@ -22,16 +30,57 @@ static uint32_t rd_le32(const uint8_t *p)
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static uint32_t align_up(uint32_t v, uint32_t pg)
+{
+    return (v + pg - 1U) & ~(pg - 1U);
+}
+
+uint32_t android_boot_total_size(const android_boot_img_hdr_t *h)
+{
+    uint32_t pg, off;
+
+    if (!h || memcmp(h->magic, ANDROID_BOOT_MAGIC, ANDROID_BOOT_MAGIC_SIZE) != 0) {
+        return 0U;
+    }
+    pg = h->page_size;
+    if (pg < 512U || (pg & (pg - 1U)) != 0U) {
+        return 0U;
+    }
+    off = pg;
+    off += align_up(h->kernel_size, pg);
+    off += align_up(h->ramdisk_size, pg);
+    off += align_up(h->second_size, pg);
+    if (h->header_version >= 1U) {
+        off += align_up(h->recovery_dtbo_size, pg);
+    }
+    if (h->header_version >= 2U) {
+        off += align_up(h->dtb_size, pg);
+    }
+    return off;
+}
+
 int android_boot_inspect(uint32_t addr)
 {
     const android_boot_img_hdr_t *h = (const android_boot_img_hdr_t *)(uintptr_t)addr;
+    const uimage_hdr_t *uh = (const uimage_hdr_t *)(uintptr_t)addr;
+
+    if (be32(uh->ih_magic) == UIMAGE_MAGIC) {
+        char name[33];
+        memcpy(name, uh->ih_name, 32U);
+        name[32] = '\0';
+        kprintf("uImage @ 0x%08x: '%s' size=0x%08x load=0x%08x ep=0x%08x comp=%u\n",
+                addr, name, be32(uh->ih_size), be32(uh->ih_load),
+                be32(uh->ih_ep), (uint32_t)uh->ih_comp);
+        return 0;
+    }
 
     if (memcmp(h->magic, ANDROID_BOOT_MAGIC, ANDROID_BOOT_MAGIC_SIZE) != 0) {
-        kprintf("No ANDROID! magic at 0x%08x\n", addr);
+        kprintf("No ANDROID!/uImage magic at 0x%08x\n", addr);
         return -1;
     }
 
-    kprintf("Android boot image @ 0x%08x (hdr v%u)\n", addr, h->header_version);
+    kprintf("Android boot image @ 0x%08x (hdr v%u total=0x%x)\n",
+            addr, h->header_version, android_boot_total_size(h));
     kprintf("  kernel:  size=0x%08x addr=0x%08x\n", h->kernel_size, h->kernel_addr);
     kprintf("  ramdisk: size=0x%08x addr=0x%08x\n", h->ramdisk_size, h->ramdisk_addr);
     kprintf("  second:  size=0x%08x addr=0x%08x\n", h->second_size, h->second_addr);
@@ -48,6 +97,52 @@ int android_boot_inspect(uint32_t addr)
         kprintf("  cmdline: %s\n", cmd);
     }
     return 0;
+}
+
+static uint32_t fdt_get_root_u32(uint32_t addr, const char *prop_name, uint32_t def_val)
+{
+    const fdt_header_t *hdr = (const fdt_header_t *)(uintptr_t)addr;
+    const uint8_t *base = (const uint8_t *)(uintptr_t)addr;
+    uint32_t off, end, str_off;
+    int depth = 0;
+
+    if (be32(hdr->magic) != FDT_MAGIC) {
+        return def_val;
+    }
+    off = be32(hdr->off_dt_struct);
+    end = off + be32(hdr->size_dt_struct);
+    str_off = be32(hdr->off_dt_strings);
+
+    while (off + 4U <= end) {
+        uint32_t tok = be32(*(const uint32_t *)(base + off));
+        off += 4U;
+        if (tok == FDT_BEGIN_NODE) {
+            depth++;
+            while (off < end && base[off] != '\0') off++;
+            off = (off + 4U) & ~3U;
+        } else if (tok == FDT_END_NODE) {
+            depth--;
+            if (depth <= 0) break;
+        } else if (tok == FDT_PROP) {
+            uint32_t len, nameoff;
+            const char *pname;
+            if (off + 8U > end) break;
+            len = be32(*(const uint32_t *)(base + off));
+            nameoff = be32(*(const uint32_t *)(base + off + 4U));
+            off += 8U;
+            if (off + len > end) break;
+            pname = (const char *)(base + str_off + nameoff);
+            if (depth == 1 && len == 4U && strcmp(pname, prop_name) == 0) {
+                return be32(*(const uint32_t *)(base + off));
+            }
+            off = (off + len + 3U) & ~3U;
+        } else if (tok == FDT_NOP) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    return def_val;
 }
 
 int fdt_get_node_prop_str(uint32_t addr, const char *node_name, const char *prop_name,
@@ -348,10 +443,101 @@ int fdt_patch_chosen(uint32_t addr, uint32_t buf_cap, const char *bootargs,
     return 0;
 }
 
+int fdt_add_memory_node(uint32_t addr, uint32_t buf_cap, uint32_t mem_base, uint32_t mem_size)
+{
+    fdt_header_t *hdr = (fdt_header_t *)(uintptr_t)addr;
+    uint8_t *base = (uint8_t *)(uintptr_t)addr;
+    uint32_t off, end, root_end = 0U, acells, scells;
+    uint32_t reg_cells[4];
+    uint32_t reg_len = 0U;
+    char node_name[32];
+    uint32_t nlen_aligned, node_sz, ins_off;
+    int depth = 0, has_mem = 0, rc;
+
+    if (be32(hdr->magic) != FDT_MAGIC || mem_size == 0U) {
+        return -1;
+    }
+
+    acells = fdt_get_root_u32(addr, "#address-cells", 2U);
+    scells = fdt_get_root_u32(addr, "#size-cells", 2U);
+
+    off = be32(hdr->off_dt_struct);
+    end = off + be32(hdr->size_dt_struct);
+    while (off + 4U <= end) {
+        uint32_t tok = be32(*(const uint32_t *)(base + off));
+        uint32_t tok_off = off;
+        off += 4U;
+        if (tok == FDT_BEGIN_NODE) {
+            const char *nname = (const char *)(base + off);
+            depth++;
+            if (depth == 2 && strncmp(nname, "memory", 6U) == 0) {
+                has_mem = 1;
+            }
+            while (off < end && base[off] != '\0') off++;
+            off = (off + 4U) & ~3U;
+        } else if (tok == FDT_END_NODE) {
+            if (depth == 1) {
+                root_end = tok_off;
+                break;
+            }
+            depth--;
+        } else if (tok == FDT_PROP) {
+            uint32_t len = be32(*(const uint32_t *)(base + off));
+            off = (off + 8U + len + 3U) & ~3U;
+        } else if (tok == FDT_NOP) {
+            continue;
+        } else {
+            break;
+        }
+    }
+
+    if (has_mem) {
+        return 0;
+    }
+    if (root_end == 0U) {
+        return -1;
+    }
+
+    ksnprintf(node_name, sizeof(node_name), "memory@%x", mem_base);
+    nlen_aligned = ((uint32_t)strlen(node_name) + 1U + 3U) & ~3U;
+    node_sz = 4U + nlen_aligned + 4U;
+    if (fdt_insert_struct_bytes(base, hdr, buf_cap, root_end, node_sz) != 0) {
+        return -1;
+    }
+    *(uint32_t *)(base + root_end) = be32(FDT_BEGIN_NODE);
+    memset(base + root_end + 4U, 0, nlen_aligned);
+    memcpy(base + root_end + 4U, node_name, strlen(node_name) + 1U);
+    *(uint32_t *)(base + root_end + 4U + nlen_aligned) = be32(FDT_END_NODE);
+    ins_off = root_end + 4U + nlen_aligned;
+
+    rc = fdt_append_prop_at(base, hdr, buf_cap, ins_off, "device_type", "memory", 7U);
+    if (rc < 0) return -1;
+    ins_off += (uint32_t)rc;
+
+    if (acells == 2U) {
+        reg_cells[reg_len++] = 0U;
+        reg_cells[reg_len++] = be32(mem_base);
+    } else {
+        reg_cells[reg_len++] = be32(mem_base);
+    }
+    if (scells == 2U) {
+        reg_cells[reg_len++] = 0U;
+        reg_cells[reg_len++] = be32(mem_size);
+    } else {
+        reg_cells[reg_len++] = be32(mem_size);
+    }
+    rc = fdt_append_prop_at(base, hdr, buf_cap, ins_off, "reg", reg_cells, reg_len * 4U);
+    if (rc < 0) return -1;
+
+    kprintf("FDT added /%s (0x%08x + 0x%08x, cells=%u/%u)\n",
+            node_name, mem_base, mem_size, acells, scells);
+    return 0;
+}
+
 int fdt_inspect(uint32_t addr)
 {
     const fdt_header_t *hdr = (const fdt_header_t *)(uintptr_t)addr;
-    char prop[128];
+    char prop[160];
 
     if (be32(hdr->magic) == DT_TABLE_MAGIC) {
         const dt_table_header_t *th = (const dt_table_header_t *)(uintptr_t)addr;
@@ -433,79 +619,235 @@ int mboot_hdr_inspect(uint32_t addr)
     return 0;
 }
 
-static uint32_t align_up(uint32_t v, uint32_t pg)
+static void append_str_opt(char *dst, size_t cap, const char *s)
 {
-    return (v + pg - 1U) & ~(pg - 1U);
+    size_t cur, add;
+    if (!s || s[0] == '\0') return;
+    cur = strlen(dst);
+    add = strlen(s);
+    if (cur > 0U && cur + 1U < cap) {
+        dst[cur++] = ' ';
+        dst[cur] = '\0';
+    }
+    if (cur + add >= cap) {
+        add = (cap > cur + 1U) ? (cap - cur - 1U) : 0U;
+    }
+    if (add > 0U) {
+        memcpy(dst + cur, s, add);
+        dst[cur + add] = '\0';
+    }
+}
+
+static int str_contains(const char *hay, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    const char *p = hay;
+    if (nlen == 0U) return 1;
+    while (*p != '\0') {
+        if (strncmp(p, needle, nlen) == 0) {
+            return 1;
+        }
+        p++;
+    }
+    return 0;
+}
+
+static void build_atags(uint32_t tags_addr, uint32_t mem_base, uint32_t mem_size,
+                        uint32_t rd_start, uint32_t rd_size, const char *cmdline)
+{
+    uint32_t *p = (uint32_t *)(uintptr_t)tags_addr;
+
+    p[0] = 5U;
+    p[1] = ATAG_CORE;
+    p[2] = 0U;
+    p[3] = 0U;
+    p[4] = 0U;
+    p += 5;
+
+    p[0] = 4U;
+    p[1] = ATAG_MEM;
+    p[2] = mem_size;
+    p[3] = mem_base;
+    p += 4;
+
+    if (rd_size > 0U) {
+        p[0] = 4U;
+        p[1] = ATAG_INITRD2;
+        p[2] = rd_start;
+        p[3] = rd_size;
+        p += 4;
+    }
+
+    if (cmdline && cmdline[0] != '\0') {
+        uint32_t len = (uint32_t)strlen(cmdline) + 1U;
+        uint32_t words = 2U + ((len + 3U) >> 2);
+        p[0] = words;
+        p[1] = ATAG_CMDLINE;
+        memset(&p[2], 0, (words - 2U) * 4U);
+        memcpy(&p[2], cmdline, len);
+        p += words;
+    }
+
+    p[0] = 0U;
+    p[1] = ATAG_NONE;
+}
+
+static void get_kernel_mem_pool(uint32_t *out_base, uint32_t *out_size)
+{
+    const char *a = env_get("MI_KERNEL_POOL1_ADR");
+    const char *l = env_get("MI_KERNEL_POOL1_LEN");
+    uint32_t base = a ? strtoul(a, NULL, 16) : (uint32_t)MT5867_KERNEL_POOL1_PHYS;
+    uint32_t len = l ? strtoul(l, NULL, 16) : (uint32_t)MT5867_KERNEL_POOL1_SIZE;
+
+    if (base < MT5867_SDRAM_BASE) {
+        base += MT5867_SDRAM_BASE;
+    }
+    *out_base = base;
+    *out_size = len;
+}
+
+static void linux_handoff(uint32_t entry_addr, uint32_t machid, uint32_t r2_arg)
+{
+    typedef void (*linux_entry_t)(uint32_t zero, uint32_t arch_id, uint32_t params);
+    linux_entry_t entry = (linux_entry_t)(uintptr_t)entry_addr;
+
+    kprintf("[AT][MB][start kr][%u]\n\nStarting kernel ...\n\n", mt5867_timer_get_ms());
+    mt5867_serial_flush();
+    mt5867_cleanup_before_linux();
+    entry(0U, machid, r2_arg);
 }
 
 int android_boot_execute(uint32_t addr, int dry_run)
 {
     const android_boot_img_hdr_t *h = (const android_boot_img_hdr_t *)(uintptr_t)addr;
-    uint32_t pg, off, k_off, r_off, s_off, dtbo_off, dtb_off;
-    uint32_t dtb_dst = 0U;
+    const uimage_hdr_t *uh = (const uimage_hdr_t *)(uintptr_t)addr;
+    const char *env_mach = env_get("machid");
+    uint32_t machid = env_mach ? strtoul(env_mach, NULL, 16) : 0xFFFFFFFFUL;
+    uint32_t mem_base = 0U, mem_size = 0U;
+    uint32_t entry_addr, rd_dst = 0U, rd_size = 0U, dtb_dst = 0U, r2_arg;
+    int has_fdt = 0;
+    char bootargs[1024];
 
-    if (memcmp(h->magic, ANDROID_BOOT_MAGIC, ANDROID_BOOT_MAGIC_SIZE) != 0) {
-        kprintf("bootm: invalid ANDROID! magic at 0x%08x\n", addr);
-        return -1;
-    }
-    pg = h->page_size;
-    if (pg < 512U || (pg & (pg - 1U)) != 0U) {
-        kprintf("bootm: bad page_size %u\n", pg);
-        return -1;
-    }
+    get_kernel_mem_pool(&mem_base, &mem_size);
+    bootargs[0] = '\0';
+    append_str_opt(bootargs, sizeof(bootargs), env_get("bootargs"));
 
-    off = pg;
-    k_off = off;
-    off += align_up(h->kernel_size, pg);
-    r_off = off;
-    off += align_up(h->ramdisk_size, pg);
-    s_off = off;
-    off += align_up(h->second_size, pg);
-    dtbo_off = off;
-    if (h->header_version >= 1U) {
-        off += align_up(h->recovery_dtbo_size, pg);
-    }
-    dtb_off = off;
-    (void)s_off;
-    (void)dtbo_off;
-
-    if (h->kernel_size > 0U && h->kernel_addr != 0U) {
-        memcpy((void *)(uintptr_t)h->kernel_addr,
-               (const void *)(uintptr_t)(addr + k_off), h->kernel_size);
-    }
-    if (h->ramdisk_size > 0U && h->ramdisk_addr != 0U) {
-        memcpy((void *)(uintptr_t)h->ramdisk_addr,
-               (const void *)(uintptr_t)(addr + r_off), h->ramdisk_size);
-    }
-    if (h->header_version >= 2U && h->dtb_size > 0U && h->dtb_addr != 0U) {
-        uint32_t src_dtb = addr + dtb_off;
-        uint32_t src_sz = h->dtb_size;
-        const dt_table_header_t *th = (const dt_table_header_t *)(uintptr_t)src_dtb;
-
-        dtb_dst = (uint32_t)h->dtb_addr;
-        if (be32(th->magic) == DT_TABLE_MAGIC && be32(th->dt_entry_count) > 0U) {
-            const dt_table_entry_t *e = (const dt_table_entry_t *)(uintptr_t)(src_dtb + be32(th->dt_entries_offset));
-            src_dtb += be32(e->dt_offset);
-            src_sz = be32(e->dt_size);
+    if (be32(uh->ih_magic) == UIMAGE_MAGIC) {
+        uint32_t sz = be32(uh->ih_size);
+        uint32_t load = be32(uh->ih_load);
+        entry_addr = be32(uh->ih_ep);
+        if (uh->ih_comp != 0U) {
+            kprintf("bootm: unsupported uImage compression %u\n", (uint32_t)uh->ih_comp);
+            return -1;
         }
-        memcpy((void *)(uintptr_t)dtb_dst, (const void *)(uintptr_t)src_dtb, src_sz);
+        memmove((void *)(uintptr_t)load,
+                (const void *)(uintptr_t)(addr + sizeof(uimage_hdr_t)), sz);
+        if (be32(*(const uint32_t *)(uintptr_t)MT5867_FDT_LOAD_ADDR) == FDT_MAGIC) {
+            dtb_dst = (uint32_t)MT5867_FDT_LOAD_ADDR;
+            has_fdt = 1;
+        }
+    } else if (memcmp(h->magic, ANDROID_BOOT_MAGIC, ANDROID_BOOT_MAGIC_SIZE) == 0) {
+        uint32_t pg = h->page_size;
+        uint32_t off, k_off, r_off, dtb_off, k_end;
+
+        if (pg < 512U || (pg & (pg - 1U)) != 0U) {
+            kprintf("bootm: bad page_size %u\n", pg);
+            return -1;
+        }
+
+        off = pg;
+        k_off = off;
+        off += align_up(h->kernel_size, pg);
+        r_off = off;
+        off += align_up(h->ramdisk_size, pg);
+        off += align_up(h->second_size, pg);
+        if (h->header_version >= 1U) {
+            off += align_up(h->recovery_dtbo_size, pg);
+        }
+        dtb_off = off;
+
+        entry_addr = h->kernel_addr;
+        k_end = entry_addr + h->kernel_size;
+
+        if (h->cmdline[0] != '\0') {
+            char tmp[513];
+            memcpy(tmp, h->cmdline, 512U);
+            tmp[512] = '\0';
+            append_str_opt(bootargs, sizeof(bootargs), tmp);
+        }
+
+        if (h->kernel_size > 0U && entry_addr != 0U) {
+            memmove((void *)(uintptr_t)entry_addr,
+                    (const void *)(uintptr_t)(addr + k_off), h->kernel_size);
+        }
+
+        if (h->ramdisk_size > 0U) {
+            uint32_t fdt_lo = (uint32_t)MT5867_FDT_LOAD_ADDR;
+            uint32_t fdt_hi = fdt_lo + (uint32_t)MT5867_FDT_MAX_SIZE;
+            rd_size = h->ramdisk_size;
+            rd_dst = h->ramdisk_addr;
+            if (rd_dst == 0U ||
+                (rd_dst < k_end + 0x00100000UL && rd_dst + rd_size > entry_addr) ||
+                (rd_dst < fdt_hi && rd_dst + rd_size > fdt_lo)) {
+                rd_dst = (uint32_t)MT5867_RAMDISK_SAFE_ADDR;
+                kprintf("bootm: relocated ramdisk 0x%08x -> 0x%08x (kernel end 0x%08x)\n",
+                        h->ramdisk_addr, rd_dst, k_end);
+            }
+            memmove((void *)(uintptr_t)rd_dst,
+                    (const void *)(uintptr_t)(addr + r_off), rd_size);
+        }
+
+        if (h->header_version >= 2U && h->dtb_size > 0U) {
+            uint32_t src_dtb = addr + dtb_off;
+            uint32_t src_sz = h->dtb_size;
+            const dt_table_header_t *th = (const dt_table_header_t *)(uintptr_t)src_dtb;
+
+            if (be32(th->magic) == DT_TABLE_MAGIC && be32(th->dt_entry_count) > 0U) {
+                const dt_table_entry_t *e = (const dt_table_entry_t *)(uintptr_t)(src_dtb + be32(th->dt_entries_offset));
+                src_dtb += be32(e->dt_offset);
+                src_sz = be32(e->dt_size);
+            }
+            if (be32(*(const uint32_t *)(uintptr_t)src_dtb) == FDT_MAGIC && src_sz < MT5867_FDT_MAX_SIZE) {
+                dtb_dst = (uint32_t)MT5867_FDT_LOAD_ADDR;
+                memmove((void *)(uintptr_t)dtb_dst, (const void *)(uintptr_t)src_dtb, src_sz);
+                has_fdt = 1;
+            }
+        }
     } else {
-        dtb_dst = h->tags_addr;
+        kprintf("bootm: invalid image magic at 0x%08x\n", addr);
+        return -1;
     }
 
-    kprintf("bootm: entry=0x%08x ramdisk=0x%08x dtb=0x%08x%s\n",
-            h->kernel_addr, h->ramdisk_addr, dtb_dst, dry_run ? " (dry-run)" : "");
+    if (!str_contains(bootargs, "LX_MEM=")) {
+        char lx[40];
+        ksnprintf(lx, sizeof(lx), "LX_MEM=0x%x", mem_size);
+        append_str_opt(bootargs, sizeof(bootargs), lx);
+    }
+    if (!str_contains(bootargs, "EMAC_MEM=")) {
+        append_str_opt(bootargs, sizeof(bootargs), "EMAC_MEM=0x40800000,0x100000");
+    }
+
+    if (has_fdt) {
+        (void)fdt_patch_chosen(dtb_dst, (uint32_t)MT5867_FDT_MAX_SIZE,
+                               bootargs, rd_dst, rd_dst + rd_size);
+        (void)fdt_add_memory_node(dtb_dst, (uint32_t)MT5867_FDT_MAX_SIZE, mem_base, mem_size);
+        r2_arg = dtb_dst;
+    } else {
+        uint32_t tags = (memcmp(h->magic, ANDROID_BOOT_MAGIC, ANDROID_BOOT_MAGIC_SIZE) == 0 && h->tags_addr != 0U)
+                        ? h->tags_addr : (uint32_t)MT5867_ATAGS_ADDR;
+        build_atags(tags, mem_base, mem_size, rd_dst, rd_size, bootargs);
+        r2_arg = tags;
+    }
+
+    kprintf("bootm: entry=0x%08x ramdisk=0x%08x(0x%x) %s=0x%08x machid=0x%08x%s\n",
+            entry_addr, rd_dst, rd_size, has_fdt ? "fdt" : "atags",
+            r2_arg, machid, dry_run ? " (dry-run)" : "");
 
     if (dry_run) {
         return 0;
     }
 
-    {
-        typedef void (*linux_entry_t)(uint32_t zero, uint32_t arch_id, uint32_t fdt_addr);
-        linux_entry_t entry = (linux_entry_t)(uintptr_t)h->kernel_addr;
-        __asm__ volatile ("cpsid if" ::: "memory");
-        entry(0U, 0xFFFFFFFFU, dtb_dst);
-    }
+    linux_handoff(entry_addr, machid, r2_arg);
     return 0;
 }
 

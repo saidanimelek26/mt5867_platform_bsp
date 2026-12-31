@@ -48,6 +48,18 @@ int mt5867_serial_getc(void)
     return (int)(mmio_read32(MT5867_UART0_BASE + MT5867_UART_RBR_THR_OFF) & 0xFFU);
 }
 
+void mt5867_serial_flush(void)
+{
+    uint32_t limit = 100000U;
+    while ((mmio_read32(MT5867_UART0_BASE + MT5867_UART_LSR_OFF) &
+            (MT5867_UART_LSR_THRE | MT5867_UART_LSR_TEMT)) !=
+           (MT5867_UART_LSR_THRE | MT5867_UART_LSR_TEMT)) {
+        if (--limit == 0U) {
+            break;
+        }
+    }
+}
+
 void mt5867_serial_disable_pad(void)
 {
     uint32_t v = mmio_read32(MT5867_RIU_BASE + MT5867_RIU_UART_PAD_OFF);
@@ -56,7 +68,7 @@ void mt5867_serial_disable_pad(void)
 
 int kprintf(const char *fmt, ...)
 {
-    char buf[256];
+    char buf[512];
     va_list ap;
     int n;
 

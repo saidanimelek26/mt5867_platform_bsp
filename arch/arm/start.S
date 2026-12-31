@@ -110,6 +110,11 @@ set_irq_stack:
 
     .global cpu_init_cp15
 cpu_init_cp15:
+    push    {lr}
+    mrc     p15, 0, r0, c1, c0, 0
+    tst     r0, #0x0004                 /* flush dirty lines if D-cache was on */
+    blne    v7_flush_dcache_all
+
     mov     r0, #0
     mcr     p15, 0, r0, c8, c7, 0       /* TLBIALL */
     mcr     p15, 0, r0, c7, c5, 0       /* ICIALLU */
@@ -126,8 +131,10 @@ cpu_init_cp15:
     orrne   r0, r0, #0x00800000
 
     mcr     p15, 0, r0, c1, c0, 0
+    ldr     r0, =_start
+    mcr     p15, 0, r0, c12, c0, 0      /* VBAR = _start */
     isb     sy
-    bx      lr
+    pop     {pc}
 
     .global dcache_invalidate_enable
 dcache_invalidate_enable:
@@ -204,6 +211,70 @@ mmu_enable_l1:
     orr     r1, r1, #0x1000             /* I */
     orr     r1, r1, #0x0001             /* M */
     mcr     p15, 0, r1, c1, c0, 0
+    isb     sy
+    bx      lr
+
+    .global v7_flush_dcache_all
+v7_flush_dcache_all:
+    push    {r4-r11, lr}
+    dmb     sy
+    mrc     p15, 1, r0, c0, c0, 1       /* CLIDR */
+    ands    r3, r0, #0x07000000
+    lsr     r3, r3, #23                 /* LoC * 2 */
+    beq     5f
+    mov     r10, #0
+1:
+    add     r2, r10, r10, lsr #1
+    lsr     r1, r0, r2
+    and     r1, r1, #7
+    cmp     r1, #2
+    blt     4f
+    mcr     p15, 2, r10, c0, c0, 0      /* CSSELR */
+    isb     sy
+    mrc     p15, 1, r1, c0, c0, 0       /* CCSIDR */
+    and     r2, r1, #7
+    add     r2, r2, #4
+    movw    r4, #0x03ff
+    ands    r4, r4, r1, lsr #3
+    clz     r5, r4
+    movw    r7, #0x7fff
+    ands    r7, r7, r1, lsr #13
+2:
+    mov     r9, r4
+3:
+    orr     r11, r10, r9, lsl r5
+    orr     r11, r11, r7, lsl r2
+    mcr     p15, 0, r11, c7, c14, 2     /* DCCISW */
+    subs    r9, r9, #1
+    bge     3b
+    subs    r7, r7, #1
+    bge     2b
+4:
+    add     r10, r10, #2
+    cmp     r3, r10
+    bgt     1b
+5:
+    mov     r10, #0
+    mcr     p15, 2, r10, c0, c0, 0
+    dsb     sy
+    isb     sy
+    mov     r0, #0
+    mcr     p15, 0, r0, c7, c5, 0       /* ICIALLU */
+    pop     {r4-r11, pc}
+
+    .global cpu_disable_caches_mmu
+cpu_disable_caches_mmu:
+    cpsid   aif
+    mrc     p15, 0, r0, c1, c0, 0
+    bic     r0, r0, #0x1000             /* I */
+    bic     r0, r0, #0x0005             /* C | M */
+    mcr     p15, 0, r0, c1, c0, 0
+    isb     sy
+    mov     r0, #0
+    mcr     p15, 0, r0, c7, c5, 0       /* ICIALLU */
+    mcr     p15, 0, r0, c7, c5, 6       /* BPIALL */
+    mcr     p15, 0, r0, c8, c7, 0       /* TLBIALL */
+    dsb     sy
     isb     sy
     bx      lr
 

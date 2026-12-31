@@ -12,22 +12,24 @@ BIN_PATH = os.path.join(ROOT, "build", "mt5867_bsp.bin")
 FW_DIR = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("MT5867_FW_DIR", "")
 REAL_MBOOT = os.path.join(FW_DIR, "partitions", "MBOOT.img") if FW_DIR else ""
 REAL_BOOT = os.path.join(FW_DIR, "partitions", "boot.img") if FW_DIR else ""
+REAL_RECOVERY = os.path.join(FW_DIR, "partitions", "recovery.img") if FW_DIR else ""
 REAL_DTB = os.path.join(FW_DIR, "boot_extracted", "boot_dtb.bin") if FW_DIR else ""
 REAL_OEM = os.path.join(FW_DIR, "partitions", "oem.img") if FW_DIR else ""
 
 EXPECTED_IRQ_SP = 0x29700780 - 0x10000
 
 
-def make_synthetic_android_boot(dtb_blob):
+def make_synthetic_android_boot(dtb_blob, force_overlap=False):
     page = 2048
     kernel = b"\x1e\xff\x2f\xe1" * 16
     ramdisk = b"RAMDISK-TEST-PAYLOAD" * 8
+    rd_addr = 0x20208020 if force_overlap else 0x21200000
     hdr = bytearray(page)
     hdr[0:8] = b"ANDROID!"
     struct.pack_into(
         "<10I", hdr, 8,
         len(kernel), 0x20208000,
-        len(ramdisk), 0x21200000,
+        len(ramdisk), rd_addr,
         0, 0,
         0x20208100, page,
         2, 0x16000161,
@@ -44,11 +46,15 @@ def make_synthetic_android_boot(dtb_blob):
 
 
 def make_minimal_fdt():
-    strs = b"model\x00"
+    strs = b"model\x00#address-cells\x00#size-cells\x00"
     val = b"MT5867-SIM\x00\x00"
-    dt_struct = struct.pack(">II", 1, 0) + \
-                struct.pack(">III", 3, 11, 0) + val + \
-                struct.pack(">II", 2, 9)
+    dt_struct = (
+        struct.pack(">II", 1, 0)
+        + struct.pack(">III", 3, 11, 0) + val
+        + struct.pack(">IIII", 3, 4, 6, 2)
+        + struct.pack(">IIII", 3, 4, 21, 2)
+        + struct.pack(">II", 2, 9)
+    )
     rsvmap = b"\x00" * 16
     off_rsv = 40
     off_struct = off_rsv + len(rsvmap)
@@ -73,6 +79,82 @@ def make_test_sparse_image():
     return hdr + c_raw + c_fill + c_dc, expected
 
 
+def install_mstar_part_table(fcie, entries):
+    drv = bytearray(512)
+    struct.pack_into("<HHI", drv, 0, 0x1630, 512, len(fcie.disk) // 512)
+    fcie.put_part_data(0, bytes(drv))
+    for idx, (name, start_lba, blk_cnt) in enumerate(entries, start=1):
+        sec = bytearray(512)
+        struct.pack_into("<HHIII", sec, 0, 0x5840, 0, len(entries), start_lba, blk_cnt)
+        nb = name.encode("ascii")[:31]
+        sec[0x10 : 0x10 + len(nb)] = nb
+        fcie.put_part_data(idx, bytes(sec))
+
+
+def validate_fdt_tree(blob):
+    magic, tot, off_st, off_str, _, ver, _, _, sz_str, sz_st = struct.unpack_from(">10I", blob, 0)
+    if magic != 0xD00DFEED or ver < 16 or off_st + sz_st > tot or off_str + sz_str > tot:
+        return False, "bad header"
+    off = off_st
+    end = off_st + sz_st
+    depth = 0
+    found_mem = False
+    found_bootargs = False
+    found_ird_s = False
+    found_ird_e = False
+    in_chosen = False
+    in_mem = False
+    while off + 4 <= end:
+        tok = struct.unpack_from(">I", blob, off)[0]
+        off += 4
+        if tok == 1:
+            nul = blob.find(b"\x00", off, end)
+            if nul < 0:
+                return False, "unterminated node name"
+            name = blob[off:nul].decode("ascii", "replace")
+            depth += 1
+            if depth == 2 and name == "chosen":
+                in_chosen = True
+            if depth == 2 and name.startswith("memory"):
+                in_mem = True
+                found_mem = True
+            off = (nul + 4) & ~3
+        elif tok == 2:
+            if depth == 2:
+                in_chosen = False
+                in_mem = False
+            depth -= 1
+            if depth < 0:
+                return False, "negative depth"
+        elif tok == 3:
+            if off + 8 > end:
+                return False, "truncated prop"
+            plen, noff = struct.unpack_from(">II", blob, off)
+            off += 8
+            if off + plen > end or off_str + noff >= tot:
+                return False, "prop out of bounds"
+            pnul = blob.find(b"\x00", off_str + noff, tot)
+            pname = blob[off_str + noff : pnul].decode("ascii", "replace")
+            if in_chosen and pname == "bootargs" and plen > 1:
+                found_bootargs = True
+            if in_chosen and pname == "linux,initrd-start" and plen == 4:
+                found_ird_s = True
+            if in_chosen and pname == "linux,initrd-end" and plen == 4:
+                found_ird_e = True
+            if in_mem and pname == "reg" and plen not in (8, 16):
+                return False, f"bad memory reg len {plen}"
+            off = (off + plen + 3) & ~3
+        elif tok == 4:
+            continue
+        elif tok == 9:
+            return (depth == 0 and found_mem and found_bootargs and found_ird_s and found_ird_e), (
+                f"depth={depth} mem={found_mem} bootargs={found_bootargs} ird={found_ird_s}/{found_ird_e}"
+            )
+        else:
+            return False, f"bad token {tok}"
+    return False, "missing FDT_END"
+
+
 def main():
     sim = MT5867BoardSim(BIN_PATH)
     bss_start_ofs, bss_end_ofs = struct.unpack_from("<II", sim.fw, 0x48)
@@ -93,24 +175,26 @@ def main():
     go_stub = struct.pack("<II", 0xE3010337, 0xE12FFF1E)
     sim.mu.mem_write(0x25600000, go_stub)
 
+    has_real_boot = bool(REAL_BOOT) and os.path.isfile(REAL_BOOT)
+    has_real_recovery = bool(REAL_RECOVERY) and os.path.isfile(REAL_RECOVERY)
+    has_real_mboot = bool(REAL_MBOOT) and os.path.isfile(REAL_MBOOT)
+    has_real_oem = bool(REAL_OEM) and os.path.isfile(REAL_OEM)
+
     dtb_blob = open(REAL_DTB, "rb").read() if (REAL_DTB and os.path.isfile(REAL_DTB)) else make_minimal_fdt()
-    syn_boot = make_synthetic_android_boot(dtb_blob)
+    syn_boot = make_synthetic_android_boot(dtb_blob, force_overlap=True)
     sim.fcie.put_part_data(100, syn_boot)
     syn_blocks = (len(syn_boot) + 511) // 512
 
-    has_real_boot = bool(REAL_BOOT) and os.path.isfile(REAL_BOOT)
     if has_real_boot:
         with open(REAL_BOOT, "rb") as f:
             sim.mu.mem_write(0x25800000, f.read(4096))
 
-    has_real_mboot = bool(REAL_MBOOT) and os.path.isfile(REAL_MBOOT)
     if has_real_mboot:
         with open(REAL_MBOOT, "rb") as f:
             mb = f.read()
         sim.mu.mem_write(0x25D00000, mb[:0x300])
         sim.mu.mem_write(0x25D10000, mb[0x292400 : 0x292400 + 0x1000])
 
-    has_real_oem = bool(REAL_OEM) and os.path.isfile(REAL_OEM)
     oem_lba = 4096
     if has_real_oem:
         with open(REAL_OEM, "rb") as f:
@@ -182,6 +266,7 @@ def main():
         "gpt write",
         "gpt info",
         "gpt find boot",
+        "mmc rescan",
         "sparse info 0x25E00000",
         "sparse ram 0x25E00000 0x25E10000 0x4000",
         "crc32 0x25E10000 1536",
@@ -238,26 +323,81 @@ def main():
         ]
     cmds += [
         "bootm 0x25000000 -n",
-        "fdt ls 0x22108000",
-        "fdt patch 0x22108000 0x10000 0x21200000 0x21200100",
-        "fdt info 0x22108000",
+        "fdt ls 0x23000000",
+        "fdt info 0x23000000",
         "bootm 0x25000000",
     ]
 
     sim.queue_commands(cmds)
-    sim.run(max_insns=200000000)
-
+    sim.run(max_insns=220000000)
     out = sim.uart_tx.decode("ascii", "replace")
-    print("=== UART0 OUTPUT ===")
-    print(out)
-    print("=== END OUTPUT ===\n")
 
-    # Separate exception-handler test: execute `svc #0` via `go`
+    # Test 2: Real-hardware MStar partition table + MPOOL 64KiB saveenv/loadenv + RTPM + BCB recovery + full bootcheck!
+    boot_sim = MT5867BoardSim(BIN_PATH)
+    rtpm_dummy = b"\x02\x00\x00" + b"\x00" * (65536 - 3)
+    if has_real_boot:
+        with open(REAL_BOOT, "rb") as f:
+            boot_img = f.read()
+        real_k_sz, _, real_r_sz, _ = struct.unpack_from("<4I", boot_img, 8)
+        real_pg = struct.unpack_from("<I", boot_img, 36)[0]
+        real_k_off = real_pg
+        real_r_off = real_pg + ((real_k_sz + real_pg - 1) & ~(real_pg - 1))
+        real_k_head = boot_img[real_k_off : real_k_off + 64]
+        real_k_tail = boot_img[real_k_off + real_k_sz - 64 : real_k_off + real_k_sz]
+        real_r_crc = zlib.crc32(boot_img[real_r_off : real_r_off + real_r_sz]) & 0xFFFFFFFF
+    else:
+        boot_img = syn_boot
+        real_k_sz = 64
+        real_r_sz = 160
+        real_k_head = b"\x1e\xff\x2f\xe1" * 16
+        real_k_tail = real_k_head
+        real_r_crc = zlib.crc32(b"RAMDISK-TEST-PAYLOAD" * 8) & 0xFFFFFFFF
+
+    rec_img = open(REAL_RECOVERY, "rb").read() if has_real_recovery else syn_boot
+    rec_blks = (len(rec_img) + 511) // 512 + 64
+    boot_lba = 2048 + rec_blks
+    boot_blks = (len(boot_img) + 511) // 512 + 64
+    boot_sim.fcie.put_part_data(512, b"\x00" * (512 * 512))
+    boot_sim.fcie.put_part_data(1024, b"\x00" * (64 * 512))
+    boot_sim.fcie.put_part_data(1100, rtpm_dummy)
+    boot_sim.fcie.put_part_data(2048, rec_img)
+    boot_sim.fcie.put_part_data(boot_lba, boot_img)
+    install_mstar_part_table(boot_sim.fcie, [
+        ("MPOOL", 512, 512),
+        ("misc", 1024, 64),
+        ("RTPM", 1100, 128),
+        ("recovery", 2048, rec_blks),
+        ("boot", boot_lba, boot_blks),
+    ])
+
+    boot_cmds = [
+        "mmc init",
+        "mmc part",
+        "setenv persist_key mt5867_v6",
+        "saveenv mmc",
+        "setenv persist_key overwritten",
+        "loadenv mmc",
+        "printenv persist_key",
+        "rtpm",
+        "bcb set 1024 boot-recovery --wipe_cache",
+        "bootcheck -n",
+        "bcb clr 1024",
+        "bootcheck",
+    ]
+    boot_sim.queue_commands(boot_cmds)
+    boot_sim.run(max_insns=400000000)
+    boot_out = boot_sim.uart_tx.decode("ascii", "replace")
+
+    # Test 3: ARM32 SWI exception vector dump + halt
     exc_sim = MT5867BoardSim(BIN_PATH)
     exc_sim.mu.mem_write(0x25600000, struct.pack("<I", 0xEF000000))
     exc_sim.queue_commands(["go 0x25600000"])
     exc_sim.run(max_insns=50000000)
     exc_out = exc_sim.uart_tx.decode("ascii", "replace")
+
+    print("=== BOOTCHECK FLOW OUTPUT ===")
+    print(boot_out)
+    print("=== END BOOTCHECK OUTPUT ===\n")
 
     errors = []
     def check(cond, msg):
@@ -268,12 +408,17 @@ def main():
             print(f"  [PASS] {msg}")
 
     print("=== VERIFICATION ===")
-    check(len(sim.rx_queue) == 0, "All UART RX bytes consumed")
+    check(len(sim.rx_queue) == 0, "All UART RX bytes consumed (main suite)")
+    check(len(boot_sim.rx_queue) == 0, "All UART RX bytes consumed (bootcheck suite)")
     check(len(sim.gic_writes) == 11, f"GICv2 init 11 writes (got {len(sim.gic_writes)})")
     check(sim.wdt_kicked, "WDT kick registered at RIU 0x3000")
     check(sim.miu_flush_count > 0, f"MIU pipe flush exercised ({sim.miu_flush_count}x)")
     check(len(sim.ephy_writes) == 8, f"EMAC EPHY 8 RIU init writes (got {len(sim.ephy_writes)})")
     check(0x84000000 in sim.psci_calls, "PSCI SMC 0x84000000 trapped")
+    check(len(sim.fcie.miu_dma_addrs) > 0 and all(a < 0x20000000 for a in sim.fcie.miu_dma_addrs),
+          f"All FCIE DMA addrs translated to MIU0 bus offset < 0x20000000 ({len(sim.fcie.miu_dma_addrs)} xfers)")
+    check(len(sim.fcie_mux_writes) == 2 and sim.fcie_pll_writes >= 12 and len(sim.fcie_clk_writes) >= 6,
+          f"FCIE silicon pad/PLL/clk init writes (mux={len(sim.fcie_mux_writes)} pll={sim.fcie_pll_writes} clk={len(sim.fcie_clk_writes)})")
     check(b"\xaa" not in sim.mu.mem_read(bss_start, bss_end - bss_start), "Full .bss zeroed")
 
     saved = sim.mu.reg_read(UC_ARM_REG_CPSR)
@@ -293,17 +438,56 @@ def main():
     for cid in (0, 1, 2, 3, 6, 7, 8, 9, 12, 16, 17, 18, 24):
         check(cid in fcie_cmd_ids, f"FCIEv5 issued CMD{cid}")
 
-    check(sim.bootm_trap == (0, 0xFFFFFFFF, 0x22108000),
-          f"bootm Linux ARM32 ABI trap (r0=0, r1=0xffffffff, r2=0x22108000), got {sim.bootm_trap}")
+    check(sim.bootm_trap == (0, 0xFFFFFFFF, 0x23000000),
+          f"bootm Linux ARM32 ABI trap (r0=0, r1=0xffffffff, r2=0x23000000), got {sim.bootm_trap}")
+    check((sim.bootm_cpsr & 0xC0) == 0xC0, f"IRQ+FIQ disabled at Linux entry (CPSR=0x{sim.bootm_cpsr:08x})")
 
-    fdt_magic_unwrapped = struct.unpack(">I", sim.mu.mem_read(0x22108000, 4))[0]
-    check(fdt_magic_unwrapped == 0xD00DFEED, f"Unwrapped FDT magic at 0x22108000 == 0x{fdt_magic_unwrapped:08x}")
+    fdt_magic_final = struct.unpack(">I", sim.mu.mem_read(0x23000000, 4))[0]
+    check(fdt_magic_final == 0xD00DFEED, f"Patched FDT magic at 0x23000000 == 0x{fdt_magic_final:08x}")
 
     check("*** EXCEPTION: SWI ***" in exc_out and "dfsr=" in exc_out and exc_sim.reached_wfi,
           "ARM32 exception vector dump + halt verified")
 
+    # Verify Test 2 (MStar partition discovery + MPOOL env + RTPM + BCB recovery + real/overlap bootcheck)
+    check(boot_sim.pm51_boot_key == 0x829F and boot_sim.pm51_base_hi == 0x0001,
+          f"PM51 RTPM boot key=0x{boot_sim.pm51_boot_key:04x} base_hi=0x{boot_sim.pm51_base_hi:04x}")
+    check(boot_sim.bootm_trap == (0, 0xFFFFFFFF, 0x23000000),
+          f"bootcheck Linux ARM32 ABI trap (r0=0, r1=0xffffffff, r2=0x23000000), got {boot_sim.bootm_trap}")
+    check((boot_sim.bootm_cpsr & 0xC0) == 0xC0,
+          f"bootcheck IRQ+FIQ disabled at entry (CPSR=0x{boot_sim.bootm_cpsr:08x})")
+
+    got_k_head = bytes(boot_sim.mu.mem_read(0x20208000, 64))
+    got_k_tail = bytes(boot_sim.mu.mem_read(0x20208000 + real_k_sz - 64, 64))
+    got_rd = bytes(boot_sim.mu.mem_read(0x23200000, real_r_sz))
+    check(got_k_head == real_k_head and got_k_tail == real_k_tail,
+          f"Kernel intact at 0x20208000..0x{0x20208000 + real_k_sz:08x} (no ramdisk overlap corruption)")
+    check((zlib.crc32(got_rd) & 0xFFFFFFFF) == real_r_crc,
+          f"Relocated ramdisk intact at 0x23200000 ({real_r_sz} bytes, crc=0x{real_r_crc:08x})")
+
+    fdt_blob_final = bytes(boot_sim.mu.mem_read(0x23000000, 0x10000))
+    fdt_ok, fdt_msg = validate_fdt_tree(fdt_blob_final)
+    check(fdt_ok, f"Strict Devicetree v17 structural validation ({fdt_msg})")
+    check(b"memory@20200000\x00" in fdt_blob_final and b"LX_MEM=0x20600000" in fdt_blob_final,
+          "bootcheck FDT contains /memory@20200000 and LX_MEM=0x20600000")
+
     for s in [
-        "MT5867 BSP 5.0 (MT5867-H1V1-B2-S)",
+        "eMMC live partitions (5, table=mstar):",
+        "env saved to MPOOL",
+        "env loaded from MPOOL primary",
+        "persist_key=mt5867_v6",
+        "RTPM: started PM51 @ 0x20010000",
+        "bootcheck: BCB requests recovery",
+        "bootcheck: loading 'recovery' (table=mstar",
+        "bootcheck: loading 'boot' (table=mstar",
+        "bootm: relocated ramdisk",
+        "FDT added /memory@20200000 (0x20200000 + 0x20600000, cells=2/2)",
+        "[AT][MB][start kr]",
+        "Starting kernel ...",
+    ]:
+        check(s in boot_out, f"bootcheck UART contains {s!r}")
+
+    for s in [
+        "MT5867 BSP 6.0 (MT5867-H1V1-B2-S)",
         "ChipID=0x00ec ver=0x01 rev=0x02",
         "PM: wakeup_src=0x05 wakeup_flag=0x0000eeff (MATCH)",
         "STR resume valid: entry=0x20208000",
@@ -323,7 +507,7 @@ def main():
         "PWM[2] @ 0x1f206620: period=0x1000 duty=0x0800 ctrl=0x0001",
         "i2c 0x50: ACK",
         "i2c[0x50][0x10]=0xab",
-        "FCIE eMMC: RCA=1 OCR=0xc0ff8080 HC",
+        "FCIE eMMC: RCA=1 OCR=0xc0ff8080 HC clk=0x01",
         "EXT_CSD: rev=7",
         "FCIE CMD6[183]=0x02 ok",
         "equal (64 bytes)",
@@ -331,6 +515,7 @@ def main():
         f"crc32(0x25710000, 512)=0x{blk_crc:08x}",
         "GPT valid: entries=64",
         "GPT[boot]:",
+        "mmc rescan: 29 live part(s) (table=gpt)",
         "Sparse v1.0 @ 0x25e00000 blk_sz=512 blks=3 chunks=3",
         f"crc32(0x25e10000, 1536)=0x{sp_crc:08x}",
         "equal (1536 bytes)",
@@ -358,16 +543,20 @@ def main():
         "mt5867_test=42",
         "src_ok=1",
         "source @ 0x25f00000: 2 line(s) run",
-        "bootm: entry=0x20208000 ramdisk=0x21200000 dtb=0x22108000 (dry-run)",
-        "FDT patched @ 0x22108000",
-        "bootargs:   console=ttyS0,115200",
+        "FDT patched @ 0x23000000",
+        "FDT added /memory@20200000",
         "0x1f206704=0x0000eeff (STR)",
         "OP-TEE stub",
     ]:
         check(s in out, f"UART contains {s!r}")
 
     if has_real_boot:
-        check("Android boot image @ 0x25800000 (hdr v2)" in out, "Real TCL boot.img parsed")
+        check("Android boot image @ 0x25800000 (hdr v2" in out, "Real TCL boot.img parsed")
+        check("androidboot.boot_devices=mstar_mci.0" in fdt_blob_final.decode("latin1"),
+              "Real TCL boot.img cmdline merged into final FDT /chosen/bootargs")
+    if has_real_recovery:
+        check("ramdisk=0x23200000(0x91afff) fdt=0x23000000" in boot_out,
+              "Real TCL 28 MiB recovery.img (9.1 MiB ramdisk) dry-run placed safely at 0x23200000")
     if has_real_mboot:
         check("MBOOT chunk @ 0x25d00000 (magic=0x0000b007" in out, "Real MBOOT.img chunk header parsed")
         check("ver:   MBOT-1106.0.10.:1426731$" in out, "Real MBOOT.img version banner parsed")

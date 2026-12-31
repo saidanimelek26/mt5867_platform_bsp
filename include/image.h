@@ -5,6 +5,8 @@
 
 #define ANDROID_BOOT_MAGIC       "ANDROID!"
 #define ANDROID_BOOT_MAGIC_SIZE  8U
+#define UIMAGE_MAGIC             0x27051956UL
+#define ZIMAGE_MAGIC             0x016F2818UL
 #define FDT_MAGIC                0xD00DFEEDUL
 #define DT_TABLE_MAGIC           0xD7B7AB1EUL
 #define MBOOT_CHUNK_MAGIC        0x0000B007UL
@@ -52,6 +54,21 @@ typedef struct {
 } __attribute__((packed)) android_boot_img_hdr_t;
 
 typedef struct {
+    uint32_t ih_magic;
+    uint32_t ih_hcrc;
+    uint32_t ih_time;
+    uint32_t ih_size;
+    uint32_t ih_load;
+    uint32_t ih_ep;
+    uint32_t ih_dcrc;
+    uint8_t  ih_os;
+    uint8_t  ih_arch;
+    uint8_t  ih_type;
+    uint8_t  ih_comp;
+    uint8_t  ih_name[32];
+} __attribute__((packed)) uimage_hdr_t;
+
+typedef struct {
     uint32_t magic;
     uint32_t totalsize;
     uint32_t off_dt_struct;
@@ -64,6 +81,7 @@ typedef struct {
     uint32_t size_dt_struct;
 } fdt_header_t;
 
+uint32_t android_boot_total_size(const android_boot_img_hdr_t *h);
 int      android_boot_inspect(uint32_t addr);
 int      android_boot_execute(uint32_t addr, int dry_run);
 int      fdt_inspect(uint32_t addr);
@@ -73,6 +91,7 @@ int      fdt_get_node_prop_str(uint32_t addr, const char *node_name, const char 
                                char *out, uint32_t out_len);
 int      fdt_patch_chosen(uint32_t addr, uint32_t buf_cap, const char *bootargs,
                           uint32_t initrd_start, uint32_t initrd_end);
+int      fdt_add_memory_node(uint32_t addr, uint32_t buf_cap, uint32_t base, uint32_t size);
 int      mboot_hdr_inspect(uint32_t addr);
 uint32_t boot_go(uint32_t addr);
 
