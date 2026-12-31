@@ -1,5 +1,7 @@
 # mt5867_platform_bsp
 
+Please note: This is not an official project, nor is it a leak or anything of the sort. It is the result of my own personal effort—the product of days of hard work spent trying to understand how MBOOT functions and how an entire platform can be built. If you are interested in this project, please be aware that this version is still in the ALPHA stage. Honestly, I am not even certain that it will work at all; it remains under development, and what is available now is merely the first version.
+
 Bare-metal ARM32 bootloader/BSP (`v5.0`) for MediaTek MT9221 / MT5867 (`MT5867-H1V1-B2-S`, reference firmware `V8-T221T01-LF1V108`).
 
 Warning: this codebase does not implement vendor `SECURITY_BOOT` / `OP-TEE` / `AVB` signing and must not be flashed to `MBOOT` on locked retail hardware. Test via `tools/sim_uart.py` or RAM-load on unlocked development hardware.
