@@ -4,6 +4,11 @@
 #include "mt5867_drivers.h"
 #include "libc.h"
 
+#define PHY_REG_BMCR    0U
+#define PHY_REG_BMSR    1U
+#define PHY_REG_ANAR    4U
+#define PHY_REG_ANLPAR  5U
+
 typedef struct {
     volatile uint32_t addr;
     volatile uint32_t status;
@@ -111,9 +116,64 @@ int mt5867_emac_phy_write(uint8_t phy_addr, uint8_t reg, uint16_t val)
     return emac_mdio_wait_idle();
 }
 
+int mt5867_emac_phy_autoneg(uint8_t phy_addr, uint32_t *speed_mbps, int *full_duplex)
+{
+    uint16_t bmsr = 0U, anar = 0U, anlpar = 0U, common;
+    uint32_t polls, spd;
+    int fd;
+    uint32_t cfg;
+
+    mt5867_emac_mdio_enable();
+    if (mt5867_emac_phy_write(phy_addr, PHY_REG_BMCR, 0x1000U) != 0) {
+        return -1;
+    }
+
+    for (polls = 0U; polls < 2000U; ++polls) {
+        if (mt5867_emac_phy_read(phy_addr, PHY_REG_BMSR, &bmsr) != 0) {
+            return -1;
+        }
+        if ((bmsr & 0x0024U) == 0x0024U) {
+            break;
+        }
+        mt5867_udelay(50U);
+    }
+    if ((bmsr & 0x0020U) == 0U) {
+        return -2;
+    }
+
+    (void)mt5867_emac_phy_read(phy_addr, PHY_REG_ANAR, &anar);
+    (void)mt5867_emac_phy_read(phy_addr, PHY_REG_ANLPAR, &anlpar);
+    common = (uint16_t)(anar & anlpar);
+
+    if (common & 0x0100U) {
+        spd = 100U;
+        fd = 1;
+    } else if (common & 0x0080U) {
+        spd = 100U;
+        fd = 0;
+    } else if (common & 0x0040U) {
+        spd = 10U;
+        fd = 1;
+    } else {
+        spd = 10U;
+        fd = 0;
+    }
+
+    cfg = emac_raw_read32(MT5867_EMAC_CFG_LO_OFF) & ~0x03U;
+    if (spd == 100U) cfg |= 0x01U;
+    if (fd) cfg |= 0x02U;
+    emac_raw_write32(MT5867_EMAC_CFG_LO_OFF, cfg);
+
+    if (speed_mbps) *speed_mbps = spd;
+    if (full_duplex) *full_duplex = fd;
+    return 0;
+}
+
 void mt5867_emac_init_regs(uint32_t rbqp_phys, const uint8_t mac[6], int loopback)
 {
     uint32_t rsr;
+
+    mt5867_emac_ephy_hw_init();
 
     rsr = emac_raw_read32(MT5867_EMAC_RSR_LO_OFF);
     emac_raw_write32(MT5867_EMAC_RSR_LO_OFF, rsr | 1U);
@@ -152,6 +212,8 @@ int mt5867_emac_ring_init(uint32_t mem_base, const uint8_t mac[6], int loopback)
         descs[i].status = 0U;
     }
 
+    mt5867_dma_sync_to_dev(mem_base + MT5867_EMAC_RX_DESC_OFF,
+                           MT5867_EMAC_RX_DESC_COUNT * (uint32_t)sizeof(emac_rx_desc_t));
     mt5867_emac_init_regs(mem_base + MT5867_EMAC_RX_DESC_OFF, mac, loopback);
     g_emac_up = 1;
     return 0;
@@ -167,6 +229,7 @@ int mt5867_emac_tx_submit(uint32_t buf_phys, uint32_t len)
     if (len == 0U || len > 2048U) {
         return -1;
     }
+    mt5867_dma_sync_to_dev(buf_phys, len);
     emac_raw_write32(MT5867_EMAC_TAR_LO_OFF, buf_phys + MT5867_EMAC_TX_ADDR_BIAS);
     emac_raw_write32(MT5867_EMAC_TCR_LO_OFF, len);
     return 0;
@@ -191,28 +254,84 @@ int mt5867_emac_send(const void *frame, uint32_t len)
 int mt5867_emac_recv(void *out_frame, uint32_t max_len)
 {
     emac_rx_desc_t *descs;
-    uint32_t addr, len, copy_len;
+    uint32_t desc_addr, addr, buf_addr, len, copy_len;
 
     if (!g_emac_up || !out_frame || max_len == 0U) {
         return 0;
     }
 
     descs = (emac_rx_desc_t *)(uintptr_t)(g_emac_mem + MT5867_EMAC_RX_DESC_OFF);
+    desc_addr = (uint32_t)(uintptr_t)&descs[g_rx_idx];
+    mt5867_dma_sync_from_dev(desc_addr, (uint32_t)sizeof(emac_rx_desc_t));
+
     addr = descs[g_rx_idx].addr;
     if ((addr & MT5867_EMAC_RX_OWN_BIT) == 0U) {
         return 0;
     }
 
     len = descs[g_rx_idx].status & MT5867_EMAC_RX_LEN_MASK;
+    buf_addr = addr & ~3U;
     copy_len = (len < max_len) ? len : max_len;
     if (copy_len > 0U) {
-        memcpy(out_frame, (const void *)(uintptr_t)(addr & ~3U), copy_len);
+        mt5867_dma_sync_from_dev(buf_addr, copy_len);
+        memcpy(out_frame, (const void *)(uintptr_t)buf_addr, copy_len);
     }
 
     descs[g_rx_idx].status = 0U;
     descs[g_rx_idx].addr = addr & ~MT5867_EMAC_RX_OWN_BIT;
+    mt5867_dma_sync_to_dev(desc_addr, (uint32_t)sizeof(emac_rx_desc_t));
     g_rx_idx = (g_rx_idx + 1U) & (MT5867_EMAC_RX_DESC_COUNT - 1U);
     return (int)copy_len;
+}
+
+int mt5867_emac_bist(uint32_t count)
+{
+    uint8_t tx_pkt[64];
+    uint8_t rx_pkt[64];
+    uint8_t mac[6];
+    uint32_t base = g_emac_up ? g_emac_mem : (uint32_t)MT5867_EMAC_MEM_PHYS;
+    uint32_t i, j, pass = 0U;
+
+    if (count == 0U) {
+        count = 4U;
+    }
+    mt5867_emac_get_mac_addr(mac);
+    if (mt5867_emac_ring_init(base, mac, 1) != 0) {
+        return -1;
+    }
+
+    for (i = 0U; i < count; ++i) {
+        uint32_t polls;
+        int got = 0;
+
+        memcpy(tx_pkt, mac, 6U);
+        memcpy(tx_pkt + 6U, mac, 6U);
+        tx_pkt[12] = 0x88U;
+        tx_pkt[13] = 0xB5U;
+        for (j = 14U; j < sizeof(tx_pkt); ++j) {
+            tx_pkt[j] = (uint8_t)((i * 31U + j) & 0xFFU);
+        }
+
+        if (mt5867_emac_send(tx_pkt, sizeof(tx_pkt)) != 0) {
+            break;
+        }
+        for (polls = 0U; polls < 2000U; ++polls) {
+            int n = mt5867_emac_recv(rx_pkt, sizeof(rx_pkt));
+            if (n == (int)sizeof(tx_pkt) && memcmp(tx_pkt, rx_pkt, sizeof(tx_pkt)) == 0) {
+                got = 1;
+                pass++;
+                break;
+            }
+            mt5867_udelay(10U);
+        }
+        if (!got) {
+            break;
+        }
+    }
+
+    (void)mt5867_emac_ring_init(base, mac, 0);
+    kprintf("EMAC0 BIST: %u/%u loopback frames ok\n", pass, count);
+    return (pass == count) ? 0 : -1;
 }
 
 void mt5867_emac_dump(uint8_t phy_addr)
@@ -226,13 +345,40 @@ void mt5867_emac_dump(uint8_t phy_addr)
         kprintf("  +0x%02x: 0x%08x\n", off, mt5867_emac_read32(off));
     }
     kprintf("  PHY[%u]:", (uint32_t)phy_addr);
-    if (mt5867_emac_phy_read(phy_addr, 0U, &pval) == 0) {
+    if (mt5867_emac_phy_read(phy_addr, PHY_REG_BMCR, &pval) == 0) {
         kprintf(" BMCR=0x%04x", (uint32_t)pval);
     } else {
         kprintf(" TIMEOUT");
     }
-    if (mt5867_emac_phy_read(phy_addr, 1U, &pval) == 0) {
+    if (mt5867_emac_phy_read(phy_addr, PHY_REG_BMSR, &pval) == 0) {
         kprintf(" BMSR=0x%04x", (uint32_t)pval);
     }
     kprintf("\n");
+}
+
+void mt5867_emac_dump_full(uint8_t phy_addr)
+{
+    uint32_t off;
+    uint8_t reg;
+
+    kprintf("EMAC0 MAC regs [0x00..0x11c]:\n");
+    for (off = 0U; off < MT5867_EMAC_REG_DUMP_END; off += 16U) {
+        kprintf("  +0x%03x: %08x %08x %08x %08x\n",
+                off,
+                mt5867_emac_read32(off),
+                mt5867_emac_read32(off + 4U),
+                mt5867_emac_read32(off + 8U),
+                mt5867_emac_read32(off + 12U));
+    }
+    kprintf("EMAC0 PHY[%u] regs [0..31]:\n", (uint32_t)phy_addr);
+    for (reg = 0U; reg < MT5867_EMAC_PHY_REG_COUNT; reg = (uint8_t)(reg + 8U)) {
+        uint8_t k;
+        kprintf("  [%02u..%02u]:", (uint32_t)reg, (uint32_t)(reg + 7U));
+        for (k = 0U; k < 8U; ++k) {
+            uint16_t v = 0xFFFFU;
+            (void)mt5867_emac_phy_read(phy_addr, (uint8_t)(reg + k), &v);
+            kprintf(" %04x", (uint32_t)v);
+        }
+        kprintf("\n");
+    }
 }

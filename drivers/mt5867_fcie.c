@@ -11,7 +11,11 @@ typedef struct {
     uint32_t rca;
     uint32_t cid[4];
     uint32_t csd[4];
+    uint8_t  ext_csd[512];
     uint32_t total_blocks;
+    uint8_t  bus_width;
+    uint8_t  part_config;
+    int      ext_csd_valid;
     int      high_cap;
     int      ready;
 } fcie_card_t;
@@ -104,10 +108,42 @@ int mt5867_fcie_reset(void)
     return 0;
 }
 
+int mt5867_fcie_cifd_read(uint8_t *buf, uint32_t bytes)
+{
+    uint32_t i, words = bytes >> 1;
+
+    if (!buf || bytes > 512U || (bytes & 1U) != 0U) {
+        return -1;
+    }
+    for (i = 0U; i < words; ++i) {
+        uint16_t w = mmio_read16(MT5867_FCIE_CIFD_BASE + (i << 2));
+        buf[i * 2U] = (uint8_t)(w & 0xFFU);
+        buf[i * 2U + 1U] = (uint8_t)(w >> 8);
+    }
+    fcie_w16(MT5867_FCIE_RST_OFF, 0x0001U);
+    fcie_w16(MT5867_FCIE_RST_OFF, 0x0002U);
+    return 0;
+}
+
+int mt5867_fcie_cifd_write(const uint8_t *buf, uint32_t bytes)
+{
+    uint32_t i, words = bytes >> 1;
+
+    if (!buf || bytes > 512U || (bytes & 1U) != 0U) {
+        return -1;
+    }
+    for (i = 0U; i < words; ++i) {
+        uint16_t w = (uint16_t)buf[i * 2U] | ((uint16_t)buf[i * 2U + 1U] << 8);
+        mmio_write16(MT5867_FCIE_CIFD_BASE + (i << 2), w);
+    }
+    fcie_w16(MT5867_FCIE_RST_OFF, (uint16_t)(fcie_r16(MT5867_FCIE_RST_OFF) | 0x0004U));
+    return 0;
+}
+
 int mt5867_fcie_send_cmd(uint16_t sd_mode, uint16_t sd_ctrl, uint32_t arg,
                          uint8_t cmd_idx, uint8_t rsp_bytes, uint8_t *rsp_buf)
 {
-    uint16_t w0, w1, w2, sz;
+    uint16_t w0, w1, w2, sz, ctl;
     uint32_t i;
     int rc;
 
@@ -119,11 +155,12 @@ int mt5867_fcie_send_cmd(uint16_t sd_mode, uint16_t sd_ctrl, uint32_t arg,
     w1 = (uint16_t)(((arg >> 16) & 0xFFU) | (arg & 0xFF00U));
     w2 = (uint16_t)(arg & 0xFFU);
 
-    fcie_w16(MT5867_FCIE_SD_CTL_OFF, (uint16_t)(fcie_r16(MT5867_FCIE_SD_CTL_OFF) | FCIE_SD_CTL_CIFC_EN));
+    ctl = (uint16_t)(fcie_r16(MT5867_FCIE_SD_CTL_OFF) & ~FCIE_SD_CTL_JOB_START);
+    fcie_w16(MT5867_FCIE_SD_CTL_OFF, (uint16_t)(ctl | FCIE_SD_CTL_CIFC_EN));
     fcie_w16(MT5867_FCIE_CIFC_OFF + 0x00U, w0);
     fcie_w16(MT5867_FCIE_CIFC_OFF + 0x04U, w1);
     fcie_w16(MT5867_FCIE_CIFC_OFF + 0x08U, w2);
-    fcie_w16(MT5867_FCIE_SD_CTL_OFF, (uint16_t)(fcie_r16(MT5867_FCIE_SD_CTL_OFF) & ~FCIE_SD_CTL_CIFC_EN));
+    fcie_w16(MT5867_FCIE_SD_CTL_OFF, (uint16_t)(ctl & ~FCIE_SD_CTL_CIFC_EN));
 
     fcie_w16(MT5867_FCIE_SD_CTL_OFF, sd_ctrl);
     fcie_w16(MT5867_FCIE_SD_CTL_OFF, (uint16_t)(sd_ctrl | FCIE_SD_CTL_JOB_START));
@@ -156,6 +193,58 @@ static uint32_t rsp_be32(const uint8_t *b)
            ((uint32_t)b[2] << 8)  | (uint32_t)b[3];
 }
 
+int mt5867_fcie_read_ext_csd(uint8_t out_ext_csd[512])
+{
+    uint32_t dma_addr = (uint32_t)(uintptr_t)out_ext_csd;
+    uint8_t rsp[8];
+    int rc;
+
+    if (!out_ext_csd) {
+        return -1;
+    }
+    mt5867_dma_sync_from_dev(dma_addr, 512U);
+    mt5867_fcie_clear_events();
+    mt5867_fcie_mask_ctrl_bits();
+    fcie_w16(MT5867_FCIE_JOB_BL_CNT_OFF, 1U);
+    fcie_w16(MT5867_FCIE_BLK_SIZE_OFF, 512U);
+    fcie_w16(MT5867_FCIE_DMA_ADDR_LO_OFF, (uint16_t)(dma_addr & 0xFFFFU));
+    fcie_w16(MT5867_FCIE_DMA_ADDR_HI_OFF, (uint16_t)(dma_addr >> 16));
+    fcie_w16(MT5867_FCIE_DMA_LEN_LO_OFF, 512U);
+    fcie_w16(MT5867_FCIE_DMA_LEN_HI_OFF, 0U);
+
+    rc = mt5867_fcie_send_cmd(0x0001U,
+                              FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN | FCIE_SD_CTL_DTRX_EN,
+                              0U, 8U, 5U, rsp);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = fcie_wait_event(FCIE_EVT_DMA_END);
+    if (rc != 0) {
+        return rc;
+    }
+    mt5867_dma_sync_from_dev(dma_addr, 512U);
+    return 0;
+}
+
+int mt5867_fcie_switch(uint8_t index, uint8_t value)
+{
+    uint32_t arg = (3U << 24) | ((uint32_t)index << 16) | ((uint32_t)value << 8) | 1U;
+    uint8_t rsp[8];
+    int rc;
+
+    if (!g_card.ready) {
+        return -1;
+    }
+    mt5867_fcie_clear_events();
+    rc = mt5867_fcie_send_cmd(0x0001U, FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN,
+                              arg, 6U, 5U, rsp);
+    if (rc == 0) {
+        if (index == 183U) g_card.bus_width = value;
+        if (index == 179U) g_card.part_config = value;
+    }
+    return rc;
+}
+
 int mt5867_fcie_card_init(uint32_t *out_blocks)
 {
     uint8_t rsp[18];
@@ -165,21 +254,15 @@ int mt5867_fcie_card_init(uint32_t *out_blocks)
     memset(&g_card, 0, sizeof(g_card));
     mt5867_fcie_reset();
 
-    /* CMD0: GO_IDLE_STATE */
     mt5867_fcie_clear_events();
     rc = mt5867_fcie_send_cmd(0x0001U, FCIE_SD_CTL_CMD_EN, 0U, 0U, 0U, NULL);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
 
-    /* CMD1: SEND_OP_COND (sector mode) */
     for (tries = 0U; tries < 64U; ++tries) {
         mt5867_fcie_clear_events();
         rc = mt5867_fcie_send_cmd(0x0001U, FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN,
                                   0x40FF8080U, 1U, 5U, rsp);
-        if (rc != 0) {
-            return rc;
-        }
+        if (rc != 0) return rc;
         g_card.ocr = rsp_be32(&rsp[1]);
         if (g_card.ocr & 0x80000000U) {
             g_card.high_cap = (g_card.ocr & 0x40000000U) ? 1 : 0;
@@ -187,71 +270,60 @@ int mt5867_fcie_card_init(uint32_t *out_blocks)
         }
         mt5867_udelay(100U);
     }
-    if ((g_card.ocr & 0x80000000U) == 0U) {
-        return -4;
-    }
+    if ((g_card.ocr & 0x80000000U) == 0U) return -4;
 
-    /* CMD2: ALL_SEND_CID */
     mt5867_fcie_clear_events();
     rc = mt5867_fcie_send_cmd(0x0001U,
                               FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN | FCIE_SD_CTL_RSPR2_EN,
                               0U, 2U, 16U, rsp);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
     g_card.cid[0] = rsp_be32(&rsp[1]);
     g_card.cid[1] = rsp_be32(&rsp[5]);
     g_card.cid[2] = rsp_be32(&rsp[9]);
     g_card.cid[3] = rsp_be32(&rsp[13]);
 
-    /* CMD3: SET_RELATIVE_ADDR (RCA=1) */
     g_card.rca = 1U;
     mt5867_fcie_clear_events();
     rc = mt5867_fcie_send_cmd(0x0001U, FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN,
                               g_card.rca << 16, 3U, 5U, rsp);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
 
-    /* CMD9: SEND_CSD */
     mt5867_fcie_clear_events();
     rc = mt5867_fcie_send_cmd(0x0001U,
                               FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN | FCIE_SD_CTL_RSPR2_EN,
                               g_card.rca << 16, 9U, 16U, rsp);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
     g_card.csd[0] = rsp_be32(&rsp[1]);
     g_card.csd[1] = rsp_be32(&rsp[5]);
     g_card.csd[2] = rsp_be32(&rsp[9]);
     g_card.csd[3] = rsp_be32(&rsp[13]);
 
-    /* CMD7: SELECT_CARD */
     mt5867_fcie_clear_events();
     rc = mt5867_fcie_send_cmd(0x0001U, FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN,
                               g_card.rca << 16, 7U, 5U, rsp);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
 
-    /* CMD16: SET_BLOCKLEN 512 */
     mt5867_fcie_clear_events();
     rc = mt5867_fcie_send_cmd(0x0001U, FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN,
                               512U, 16U, 5U, rsp);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
 
-    /* Standard 8 GiB eMMC default if high-cap CSD uses EXT_CSD */
-    if (g_card.high_cap) {
-        g_card.total_blocks = 0x00E90000U;
-    } else {
-        uint32_t c_size = ((g_card.csd[1] & 0x3FFU) << 2) | (g_card.csd[2] >> 30);
-        uint32_t mult = 1U << (((g_card.csd[2] >> 15) & 0x7U) + 2U);
-        uint32_t blen = 1U << ((g_card.csd[1] >> 16) & 0xFU);
-        g_card.total_blocks = ((c_size + 1U) * mult * blen) >> 9;
-    }
     g_card.ready = 1;
+    if (mt5867_fcie_read_ext_csd(g_card.ext_csd) == 0) {
+        uint32_t sec_cnt = (uint32_t)g_card.ext_csd[212] |
+                           ((uint32_t)g_card.ext_csd[213] << 8) |
+                           ((uint32_t)g_card.ext_csd[214] << 16) |
+                           ((uint32_t)g_card.ext_csd[215] << 24);
+        g_card.ext_csd_valid = 1;
+        g_card.part_config = g_card.ext_csd[179];
+        g_card.bus_width = g_card.ext_csd[183];
+        if (sec_cnt > 0U) {
+            g_card.total_blocks = sec_cnt;
+        }
+    }
+    if (g_card.total_blocks == 0U) {
+        g_card.total_blocks = g_card.high_cap ? 0x00E90000U : 0x00100000U;
+    }
     if (out_blocks) {
         *out_blocks = g_card.total_blocks;
     }
@@ -271,6 +343,7 @@ int mt5867_fcie_read_blocks(uint32_t lba, uint32_t count, void *buf)
         return -1;
     }
 
+    mt5867_dma_sync_from_dev(dma_addr, byte_len);
     mt5867_fcie_clear_events();
     mt5867_fcie_mask_ctrl_bits();
     fcie_w16(MT5867_FCIE_JOB_BL_CNT_OFF, (uint16_t)count);
@@ -283,17 +356,14 @@ int mt5867_fcie_read_blocks(uint32_t lba, uint32_t count, void *buf)
     rc = mt5867_fcie_send_cmd(0x0001U,
                               FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN | FCIE_SD_CTL_DTRX_EN,
                               arg, cmd, 5U, rsp);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
 
     rc = fcie_wait_event(FCIE_EVT_DMA_END);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
     if ((fcie_r16(MT5867_FCIE_SD_STS_OFF) & FCIE_SD_STS_DAT_ERR_MASK) != 0U) {
         return -5;
     }
+    mt5867_dma_sync_from_dev(dma_addr, byte_len);
 
     if (count > 1U) {
         mt5867_fcie_clear_events();
@@ -312,6 +382,7 @@ int mt5867_fcie_write_blocks(uint32_t lba, uint32_t count, const void *buf)
         return -1;
     }
 
+    mt5867_dma_sync_to_dev((uint32_t)(uintptr_t)buf, count * 512U);
     for (i = 0U; i < count; ++i) {
         uint32_t dma_addr = (uint32_t)(uintptr_t)(p + i * 512U);
         uint32_t arg = g_card.high_cap ? (lba + i) : ((lba + i) << 9);
@@ -329,18 +400,14 @@ int mt5867_fcie_write_blocks(uint32_t lba, uint32_t count, const void *buf)
 
         rc = mt5867_fcie_send_cmd(0x0001U, FCIE_SD_CTL_CMD_EN | FCIE_SD_CTL_RSP_EN,
                                   arg, 24U, 5U, rsp);
-        if (rc != 0) {
-            return rc;
-        }
+        if (rc != 0) return rc;
 
         fcie_w16(MT5867_FCIE_SD_CTL_OFF, FCIE_SD_CTL_DTRX_EN | FCIE_SD_CTL_DAT_DIR_W);
         fcie_w16(MT5867_FCIE_SD_CTL_OFF,
                  FCIE_SD_CTL_DTRX_EN | FCIE_SD_CTL_DAT_DIR_W | FCIE_SD_CTL_JOB_START);
 
         rc = fcie_wait_event(FCIE_EVT_DMA_END);
-        if (rc != 0) {
-            return rc;
-        }
+        if (rc != 0) return rc;
         if ((fcie_r16(MT5867_FCIE_SD_STS_OFF) & FCIE_SD_STS_DAT_ERR_MASK) != 0U) {
             return -5;
         }
@@ -359,4 +426,10 @@ void mt5867_fcie_print_card_info(void)
             g_card.total_blocks, g_card.total_blocks >> 11);
     kprintf("  CID: %08x %08x %08x %08x\n",
             g_card.cid[0], g_card.cid[1], g_card.cid[2], g_card.cid[3]);
+    if (g_card.ext_csd_valid) {
+        kprintf("  EXT_CSD rev=%u part_cfg=0x%02x bus_w=%u hs=%u boot_kb=%u\n",
+                (uint32_t)g_card.ext_csd[192], (uint32_t)g_card.part_config,
+                (uint32_t)g_card.bus_width, (uint32_t)g_card.ext_csd[185],
+                (uint32_t)g_card.ext_csd[226] * 128U);
+    }
 }

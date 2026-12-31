@@ -4,15 +4,22 @@
 #include "mt5867_mmap.h"
 #include "mt5867_drivers.h"
 
-#define ETH_TYPE_ARP    0x0806U
-#define ETH_TYPE_IPV4   0x0800U
-#define IP_PROTO_ICMP   1U
-#define IP_PROTO_UDP    17U
-#define TFTP_PORT       69U
-#define TFTP_OP_RRQ     1U
-#define TFTP_OP_DATA    3U
-#define TFTP_OP_ACK     4U
-#define TFTP_OP_ERR     5U
+#define ETH_TYPE_ARP        0x0806U
+#define ETH_TYPE_IPV4       0x0800U
+#define IP_PROTO_ICMP       1U
+#define IP_PROTO_UDP        17U
+#define TFTP_PORT           69U
+#define TFTP_OP_RRQ         1U
+#define TFTP_OP_DATA        3U
+#define TFTP_OP_ACK         4U
+#define TFTP_OP_ERR         5U
+#define DHCP_CLIENT_PORT    68U
+#define DHCP_SERVER_PORT    67U
+#define DHCP_MAGIC_COOKIE   0x63825363UL
+#define DHCP_DISCOVER       1U
+#define DHCP_OFFER          2U
+#define DHCP_REQUEST        3U
+#define DHCP_ACK            5U
 
 typedef struct __attribute__((packed)) {
     uint8_t  dst[6];
@@ -59,6 +66,25 @@ typedef struct __attribute__((packed)) {
     uint16_t len;
     uint16_t csum;
 } udp_hdr_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t  op;
+    uint8_t  htype;
+    uint8_t  hlen;
+    uint8_t  hops;
+    uint32_t xid;
+    uint16_t secs;
+    uint16_t flags;
+    uint32_t ciaddr;
+    uint32_t yiaddr;
+    uint32_t siaddr;
+    uint32_t giaddr;
+    uint8_t  chaddr[16];
+    uint8_t  sname[64];
+    uint8_t  file[128];
+    uint32_t cookie;
+    uint8_t  options[64];
+} dhcp_pkt_t;
 
 static uint8_t  g_rx_frame[1600];
 static uint8_t  g_tx_frame[1600];
@@ -232,8 +258,8 @@ static int net_resolve_arp(uint32_t dst_ip, uint8_t out_mac[6])
     return -1;
 }
 
-static int net_send_ipv4(const uint8_t dst_mac[6], uint32_t dst_ip, uint8_t proto,
-                         const void *payload, uint32_t plen)
+static int net_send_ipv4_ex(const uint8_t dst_mac[6], uint32_t src_ip, uint32_t dst_ip,
+                            uint8_t proto, const void *payload, uint32_t plen)
 {
     eth_hdr_t *eth = (eth_hdr_t *)g_tx_frame;
     ip_hdr_t *ip = (ip_hdr_t *)(g_tx_frame + sizeof(eth_hdr_t));
@@ -256,12 +282,18 @@ static int net_send_ipv4(const uint8_t dst_mac[6], uint32_t dst_ip, uint8_t prot
     ip->ttl = 64U;
     ip->proto = proto;
     ip->check = 0U;
-    ip->saddr = net_local_ip();
+    ip->saddr = src_ip;
     ip->daddr = dst_ip;
     ip->check = inet_csum(ip, sizeof(ip_hdr_t));
 
     memcpy(g_tx_frame + sizeof(eth_hdr_t) + sizeof(ip_hdr_t), payload, plen);
     return mt5867_emac_send(g_tx_frame, sizeof(eth_hdr_t) + tot);
+}
+
+static int net_send_ipv4(const uint8_t dst_mac[6], uint32_t dst_ip, uint8_t proto,
+                         const void *payload, uint32_t plen)
+{
+    return net_send_ipv4_ex(dst_mac, net_local_ip(), dst_ip, proto, payload, plen);
 }
 
 static void net_ensure_up(void)
@@ -334,9 +366,9 @@ int net_ping(uint32_t dst_ip, uint32_t count)
     return (got > 0U) ? 0 : -1;
 }
 
-static int net_send_udp(const uint8_t dst_mac[6], uint32_t dst_ip,
-                        uint16_t sport, uint16_t dport,
-                        const void *data, uint32_t dlen)
+static int net_send_udp_ex(const uint8_t dst_mac[6], uint32_t src_ip, uint32_t dst_ip,
+                           uint16_t sport, uint16_t dport,
+                           const void *data, uint32_t dlen)
 {
     uint8_t ubuf[1472];
     udp_hdr_t *uh = (udp_hdr_t *)ubuf;
@@ -349,7 +381,14 @@ static int net_send_udp(const uint8_t dst_mac[6], uint32_t dst_ip,
     uh->len = htons((uint16_t)(sizeof(udp_hdr_t) + dlen));
     uh->csum = 0U;
     memcpy(ubuf + sizeof(udp_hdr_t), data, dlen);
-    return net_send_ipv4(dst_mac, dst_ip, IP_PROTO_UDP, ubuf, sizeof(udp_hdr_t) + dlen);
+    return net_send_ipv4_ex(dst_mac, src_ip, dst_ip, IP_PROTO_UDP, ubuf, sizeof(udp_hdr_t) + dlen);
+}
+
+static int net_send_udp(const uint8_t dst_mac[6], uint32_t dst_ip,
+                        uint16_t sport, uint16_t dport,
+                        const void *data, uint32_t dlen)
+{
+    return net_send_udp_ex(dst_mac, net_local_ip(), dst_ip, sport, dport, data, dlen);
 }
 
 int net_tftp_get(uint32_t server_ip, const char *filename,
@@ -460,4 +499,132 @@ int net_tftp_get(uint32_t server_ip, const char *filename,
             return -1;
         }
     }
+}
+
+static int dhcp_parse_opts(const uint8_t *opts, uint32_t len, uint8_t *msg_type, uint32_t *srv_id)
+{
+    uint32_t i = 0U;
+    *msg_type = 0U;
+    while (i < len) {
+        uint8_t code = opts[i++];
+        uint8_t olen;
+        if (code == 0xFFU) break;
+        if (code == 0x00U) continue;
+        if (i >= len) break;
+        olen = opts[i++];
+        if (i + olen > len) break;
+        if (code == 53U && olen == 1U) {
+            *msg_type = opts[i];
+        } else if (code == 54U && olen == 4U && srv_id) {
+            memcpy(srv_id, &opts[i], 4U);
+        }
+        i += olen;
+    }
+    return 0;
+}
+
+static int dhcp_wait_reply(uint32_t xid, uint8_t want_type, uint32_t *yiaddr, uint32_t *srv_id)
+{
+    uint32_t polls;
+
+    for (polls = 0U; polls < 6000U; ++polls) {
+        int n = mt5867_emac_recv(g_rx_frame, sizeof(g_rx_frame));
+        if (n >= (int)(sizeof(eth_hdr_t) + sizeof(ip_hdr_t) + sizeof(udp_hdr_t) + 240U)) {
+            const eth_hdr_t *eth = (const eth_hdr_t *)g_rx_frame;
+            const ip_hdr_t *ip;
+            const udp_hdr_t *uh;
+            const dhcp_pkt_t *dp;
+            uint32_t opt_len;
+            uint8_t mtype = 0U;
+
+            if (htons(eth->ethertype) != ETH_TYPE_IPV4) {
+                continue;
+            }
+            ip = (const ip_hdr_t *)(g_rx_frame + sizeof(eth_hdr_t));
+            if (ip->proto != IP_PROTO_UDP) {
+                continue;
+            }
+            uh = (const udp_hdr_t *)(g_rx_frame + sizeof(eth_hdr_t) + sizeof(ip_hdr_t));
+            if (htons(uh->dport) != DHCP_CLIENT_PORT) {
+                continue;
+            }
+            dp = (const dhcp_pkt_t *)(uh + 1);
+            if (dp->op != 2U || dp->xid != xid || htonl(dp->cookie) != DHCP_MAGIC_COOKIE) {
+                continue;
+            }
+            opt_len = (uint32_t)htons(uh->len) - (uint32_t)sizeof(udp_hdr_t) - 240U;
+            if (opt_len > 64U) opt_len = 64U;
+            *srv_id = dp->siaddr ? dp->siaddr : ip->saddr;
+            (void)dhcp_parse_opts(dp->options, opt_len, &mtype, srv_id);
+            if (mtype == want_type) {
+                *yiaddr = dp->yiaddr;
+                return 0;
+            }
+        }
+        mt5867_udelay(50U);
+    }
+    return -1;
+}
+
+int net_dhcp(uint32_t *out_ip, uint32_t *out_srv)
+{
+    static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    dhcp_pkt_t pkt;
+    uint8_t my_mac[6];
+    uint32_t xid = htonl(0x58670001UL);
+    uint32_t offered_ip = 0U, srv_ip = 0U, ack_ip = 0U;
+    char ip_s[20], srv_s[20];
+    uint32_t p;
+
+    net_ensure_up();
+    mt5867_emac_get_mac_addr(my_mac);
+
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.op = 1U;
+    pkt.htype = 1U;
+    pkt.hlen = 6U;
+    pkt.xid = xid;
+    pkt.flags = htons(0x8000U);
+    memcpy(pkt.chaddr, my_mac, 6U);
+    pkt.cookie = htonl(DHCP_MAGIC_COOKIE);
+    pkt.options[0] = 53U;
+    pkt.options[1] = 1U;
+    pkt.options[2] = DHCP_DISCOVER;
+    pkt.options[3] = 0xFFU;
+
+    if (net_send_udp_ex(bcast, 0U, 0xFFFFFFFFU, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+                        &pkt, sizeof(pkt)) != 0) {
+        return -1;
+    }
+    if (dhcp_wait_reply(xid, DHCP_OFFER, &offered_ip, &srv_ip) != 0) {
+        kprintf("DHCP: no OFFER\n");
+        return -1;
+    }
+
+    memset(pkt.options, 0, sizeof(pkt.options));
+    p = 0U;
+    pkt.options[p++] = 53U; pkt.options[p++] = 1U; pkt.options[p++] = DHCP_REQUEST;
+    pkt.options[p++] = 50U; pkt.options[p++] = 4U; memcpy(&pkt.options[p], &offered_ip, 4U); p += 4U;
+    pkt.options[p++] = 54U; pkt.options[p++] = 4U; memcpy(&pkt.options[p], &srv_ip, 4U); p += 4U;
+    pkt.options[p++] = 0xFFU;
+
+    if (net_send_udp_ex(bcast, 0U, 0xFFFFFFFFU, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+                        &pkt, sizeof(pkt)) != 0) {
+        return -1;
+    }
+    if (dhcp_wait_reply(xid, DHCP_ACK, &ack_ip, &srv_ip) != 0) {
+        kprintf("DHCP: no ACK\n");
+        return -1;
+    }
+
+    net_format_ip(ack_ip, ip_s, sizeof(ip_s));
+    net_format_ip(srv_ip, srv_s, sizeof(srv_s));
+    (void)env_set("ipaddr", ip_s);
+    (void)env_set("serverip", srv_s);
+    g_arp_valid = 0;
+
+    if (out_ip) *out_ip = ack_ip;
+    if (out_srv) *out_srv = srv_ip;
+    kprintf("DHCP ok: ip=%s server=%s\n", ip_s, srv_s);
+    return 0;
 }

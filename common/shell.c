@@ -1,12 +1,17 @@
 #include "shell.h"
 #include "mt5867_config.h"
 #include "mt5867_mmap.h"
+#include "mt5867_mmap_table.h"
 #include "mt5867_riu.h"
 #include "mt5867_drivers.h"
 #include "libc.h"
 #include "lz4.h"
 #include "env.h"
 #include "mmc.h"
+#include "gpt.h"
+#include "sparse.h"
+#include "bcb.h"
+#include "ext4.h"
 #include "net.h"
 #include "xmodem.h"
 #include "image.h"
@@ -115,14 +120,103 @@ static int cmd_bdinfo(int argc, const char *const argv[])
 static int cmd_memmap(int argc, const char *const argv[])
 {
     (void)argc; (void)argv;
-    kprintf("MIU0:   0x%08x (%u MiB)\n", (uint32_t)MT5867_SDRAM_BASE, (uint32_t)(MT5867_SDRAM_SIZE >> 20));
-    kprintf("MBOOT:  0x%08x (%u MiB)\n", (uint32_t)MT5867_MBOOT_TEXT_BASE, (uint32_t)(MT5867_MBOOT_MEM_SIZE >> 20));
-    kprintf("POOL:   0x%08x (%u MiB)\n", (uint32_t)MT5867_MBOOT_DRAM_POOL_SIZE, (uint32_t)(MT5867_MBOOT_DRAM_POOL_SIZE >> 20));
-    kprintf("EMAC:   0x%08x (1 MiB)\n", (uint32_t)MT5867_EMAC_MEM_PHYS);
-    kprintf("ARMFW:  0x%08x (256 KiB)\n", (uint32_t)MT5867_ARMFW_MEM_PHYS);
-    kprintf("OPTEE:  0x%08x (20.38 MiB)\n", (uint32_t)MT5867_OPTEE_MEM_PHYS);
-    kprintf("SHM:    0x%08x (5 MiB)\n", (uint32_t)MT5867_OPTEE_SHM_PHYS);
-    kprintf("KERNEL: 0x%08x\n", (uint32_t)MT5867_KERNEL_LOAD_ADDR);
+    mt5867_mmap_dump();
+    return 0;
+}
+
+static int cmd_get_mmap(int argc, const char *const argv[])
+{
+    if (argc < 2) {
+        mt5867_mmap_dump();
+        return 0;
+    }
+    {
+        const mt5867_mmap_entry_t *e = mt5867_mmap_find(argv[1]);
+        if (!e) {
+            kprintf("mmap not found: %s\n", argv[1]);
+            return -1;
+        }
+        kprintf("%s: off=0x%08x phys=0x%08x len=0x%08x\n",
+                e->name, e->miu_off, (uint32_t)MT5867_SDRAM_BASE + e->miu_off, e->size);
+    }
+    return 0;
+}
+
+static int cmd_m2e(int argc, const char *const argv[])
+{
+    if (argc < 2) {
+        kprintf("usage: m2e <region_name>\n");
+        return -1;
+    }
+    if (mt5867_mmap_export_env(argv[1]) != 0) {
+        kprintf("m2e: not found: %s\n", argv[1]);
+        return -1;
+    }
+    return 0;
+}
+
+static int cmd_miu(int argc, const char *const argv[])
+{
+    if (argc >= 2 && strcmp(argv[1], "flush") == 0) {
+        mt5867_miu_flush_pipe();
+        kprintf("MIU pipe flushed\n");
+        return 0;
+    }
+    mt5867_miu_dump();
+    return 0;
+}
+
+static int cmd_clk(int argc, const char *const argv[])
+{
+    (void)argc; (void)argv;
+    mt5867_clk_dump();
+    return 0;
+}
+
+static int cmd_pm(int argc, const char *const argv[])
+{
+    if (argc >= 2 && strcmp(argv[1], "pm51") == 0) {
+        mt5867_pm51_set_enable();
+        kprintf("PM51 enabled (0x%08x=0x%08x)\n",
+                (uint32_t)MT5867_PM51_CTRL_REG, mmio_read32(MT5867_PM51_CTRL_REG));
+        return 0;
+    }
+    mt5867_pm_dump();
+    return 0;
+}
+
+static int cmd_checkstr(int argc, const char *const argv[])
+{
+    uint32_t entry = 0U;
+    (void)argc; (void)argv;
+
+    if (mt5867_str_check(&entry)) {
+        kprintf("STR resume valid: entry=0x%08x\n", entry);
+        return 0;
+    }
+    kprintf("STR inactive (flag=0x%04x)\n", (uint32_t)mt5867_str_get_flag());
+    return 0;
+}
+
+static int cmd_dcache(int argc, const char *const argv[])
+{
+    uint32_t addr, len;
+    if (argc < 4) {
+        kprintf("usage: dcache clean|inv <addr> <len>\n");
+        return -1;
+    }
+    addr = strtoul(argv[2], NULL, 16);
+    len = strtoul(argv[3], NULL, 0);
+    if (strcmp(argv[1], "clean") == 0) {
+        mt5867_dma_sync_to_dev(addr, len);
+        kprintf("dcache clean 0x%08x +%u ok\n", addr, len);
+    } else if (strcmp(argv[1], "inv") == 0) {
+        mt5867_dma_sync_from_dev(addr, len);
+        kprintf("dcache inv 0x%08x +%u ok\n", addr, len);
+    } else {
+        kprintf("usage: dcache clean|inv <addr> <len>\n");
+        return -1;
+    }
     return 0;
 }
 
@@ -131,6 +225,18 @@ static int cmd_cpuinfo(int argc, const char *const argv[])
     (void)argc; (void)argv;
     kprintf("MIDR=0x%08x MPIDR=0x%08x SCTLR=0x%08x CPSR=0x%08x\n",
             cpu_read_midr(), cpu_read_mpidr(), cpu_read_sctlr(), cpu_read_cpsr());
+    return 0;
+}
+
+static int cmd_psci(int argc, const char *const argv[])
+{
+    uint32_t fid = (argc >= 2) ? strtoul(argv[1], NULL, 16) : (uint32_t)MT5867_PSCI_VERSION;
+    uint32_t a1 = (argc >= 3) ? strtoul(argv[2], NULL, 16) : 0U;
+    uint32_t a2 = (argc >= 4) ? strtoul(argv[3], NULL, 16) : 0U;
+    uint32_t a3 = (argc >= 5) ? strtoul(argv[4], NULL, 16) : 0U;
+    uint32_t ret = psci_smc_call(fid, a1, a2, a3);
+
+    kprintf("PSCI(0x%08x) -> 0x%08x\n", fid, ret);
     return 0;
 }
 
@@ -342,11 +448,52 @@ static int cmd_sar(int argc, const char *const argv[])
     return 0;
 }
 
+static int cmd_ir(int argc, const char *const argv[])
+{
+    (void)argc; (void)argv;
+    mt5867_ir_dump();
+    return 0;
+}
+
+static int cmd_pwm(int argc, const char *const argv[])
+{
+    if (argc >= 5 && strcmp(argv[1], "set") == 0) {
+        uint32_t ch = strtoul(argv[2], NULL, 0);
+        uint16_t per = (uint16_t)strtoul(argv[3], NULL, 0);
+        uint16_t duty = (uint16_t)strtoul(argv[4], NULL, 0);
+        if (mt5867_pwm_config(ch, per, duty) != 0) {
+            kprintf("pwm bad ch %u\n", ch);
+            return -1;
+        }
+        mt5867_pwm_dump(ch);
+        return 0;
+    }
+    mt5867_pwm_dump((argc >= 2) ? strtoul(argv[1], NULL, 0) : 2U);
+    return 0;
+}
+
 static int cmd_emac(int argc, const char *const argv[])
 {
     if (argc < 2 || strcmp(argv[1], "dump") == 0) {
         uint8_t phy = (argc >= 3) ? (uint8_t)strtoul(argv[2], NULL, 0) : 0U;
         mt5867_emac_dump(phy);
+    } else if (strcmp(argv[1], "edump") == 0) {
+        uint8_t phy = (argc >= 3) ? (uint8_t)strtoul(argv[2], NULL, 0) : 0U;
+        mt5867_emac_dump_full(phy);
+    } else if (strcmp(argv[1], "autoneg") == 0) {
+        uint8_t phy = (argc >= 3) ? (uint8_t)strtoul(argv[2], NULL, 0) : 2U;
+        uint32_t spd = 0U;
+        int fd = 0;
+        int rc = mt5867_emac_phy_autoneg(phy, &spd, &fd);
+        if (rc != 0) {
+            kprintf("EMAC0 PHY[%u] autoneg failed (%d)\n", (uint32_t)phy, rc);
+            return rc;
+        }
+        kprintf("EMAC0 PHY[%u] link up: %u Mbps %s\n",
+                (uint32_t)phy, spd, fd ? "FD" : "HD");
+    } else if (strcmp(argv[1], "ebist") == 0) {
+        uint32_t cnt = (argc >= 3) ? strtoul(argv[2], NULL, 0) : 4U;
+        return mt5867_emac_bist(cnt);
     } else if (strcmp(argv[1], "init") == 0 || strcmp(argv[1], "ring") == 0) {
         uint8_t mac[6] = { 0x02, 0x58, 0x67, 0x00, 0x00, 0x01 };
         uint32_t base = (uint32_t)MT5867_EMAC_MEM_PHYS;
@@ -388,10 +535,17 @@ static int cmd_emac(int argc, const char *const argv[])
         }
         kprintf("PHY[%u][%u] <- 0x%04x\n", (uint32_t)phy, (uint32_t)reg, (uint32_t)val);
     } else {
-        kprintf("usage: emac [dump [phy]|init [mac] [loop]|ring [mem] [loop]|tx <buf> <len>|phy_w <phy> <reg> <val>]\n");
+        kprintf("usage: emac [dump|edump|autoneg|ebist|init|ring|tx|phy_w ...]\n");
         return -1;
     }
     return 0;
+}
+
+static int cmd_dhcp(int argc, const char *const argv[])
+{
+    uint32_t ip = 0U, srv = 0U;
+    (void)argc; (void)argv;
+    return net_dhcp(&ip, &srv);
 }
 
 static int cmd_ping(int argc, const char *const argv[])
@@ -453,6 +607,38 @@ static int cmd_fcie(int argc, const char *const argv[])
         mt5867_fcie_print_card_info();
     } else if (strcmp(argv[1], "info") == 0) {
         mt5867_fcie_print_card_info();
+    } else if (strcmp(argv[1], "extcsd") == 0) {
+        uint8_t buf[512];
+        uint32_t secs;
+        if (mt5867_fcie_read_ext_csd(buf) != 0) {
+            kprintf("FCIE EXT_CSD read failed\n");
+            return -1;
+        }
+        secs = (uint32_t)buf[212] | ((uint32_t)buf[213] << 8) |
+               ((uint32_t)buf[214] << 16) | ((uint32_t)buf[215] << 24);
+        kprintf("EXT_CSD: rev=%u sec_cnt=%u bus_w=%u hs=%u part_cfg=0x%02x boot_kb=%u\n",
+                (uint32_t)buf[192], secs, (uint32_t)buf[183],
+                (uint32_t)buf[185], (uint32_t)buf[179], (uint32_t)buf[226] * 128U);
+    } else if (strcmp(argv[1], "switch") == 0 && argc >= 4) {
+        uint8_t idx = (uint8_t)strtoul(argv[2], NULL, 0);
+        uint8_t val = (uint8_t)strtoul(argv[3], NULL, 0);
+        if (mt5867_fcie_switch(idx, val) != 0) {
+            kprintf("FCIE CMD6 switch failed\n");
+            return -1;
+        }
+        kprintf("FCIE CMD6[%u]=0x%02x ok\n", (uint32_t)idx, (uint32_t)val);
+    } else if (strcmp(argv[1], "cifd") == 0 && argc >= 5) {
+        uint32_t addr = strtoul(argv[3], NULL, 16);
+        uint32_t bytes = strtoul(argv[4], NULL, 0);
+        if (strcmp(argv[2], "r") == 0) {
+            if (mt5867_fcie_cifd_read((uint8_t *)(uintptr_t)addr, bytes) != 0) return -1;
+            kprintf("FCIE CIFD read %u B -> 0x%08x\n", bytes, addr);
+        } else if (strcmp(argv[2], "w") == 0) {
+            if (mt5867_fcie_cifd_write((const uint8_t *)(uintptr_t)addr, bytes) != 0) return -1;
+            kprintf("FCIE CIFD write %u B <- 0x%08x\n", bytes, addr);
+        } else {
+            return -1;
+        }
     } else if (strcmp(argv[1], "reset") == 0) {
         (void)mt5867_fcie_reset();
         kprintf("FCIE reset ok\n");
@@ -466,7 +652,7 @@ static int cmd_fcie(int argc, const char *const argv[])
         mt5867_fcie_set_mode_bits(0);
         kprintf("FCIE disabled\n");
     } else {
-        kprintf("usage: fcie [dump|init|info|reset|mask|en|dis]\n");
+        kprintf("usage: fcie [dump|init|info|extcsd|switch|cifd|reset|mask|en|dis]\n");
         return -1;
     }
     return 0;
@@ -530,10 +716,211 @@ static int cmd_mmc(int argc, const char *const argv[])
             return -1;
         }
         kprintf("mmc write.p %s 0x%x <- 0x%08x\n", part, len, addr);
+    } else if (strcmp(argv[1], "erase.p") == 0 && argc >= 3) {
+        uint32_t blks = (argc >= 4) ? strtoul(argv[3], NULL, 0) : 16U;
+        if (mmc_erase_part(argv[2], blks) != 0) {
+            kprintf("mmc erase.p %s failed\n", argv[2]);
+            return -1;
+        }
+        kprintf("mmc erase.p %s (%u blks) ok\n", argv[2], blks);
     } else {
-        kprintf("usage: mmc [info|init|part|ramdisk|read|write|read.p|write.p ...]\n");
+        kprintf("usage: mmc [info|init|part|ramdisk|read|write|read.p|write.p|erase.p ...]\n");
         return -1;
     }
+    return 0;
+}
+
+static int cmd_gpt(int argc, const char *const argv[])
+{
+    if (argc < 2 || strcmp(argv[1], "info") == 0) {
+        return gpt_inspect();
+    } else if (strcmp(argv[1], "write") == 0) {
+        if (gpt_write_default() != 0) {
+            kprintf("gpt write failed\n");
+            return -1;
+        }
+        return 0;
+    } else if (strcmp(argv[1], "find") == 0 && argc >= 3) {
+        uint32_t start = 0U, num = 0U;
+        if (gpt_find_part(argv[2], &start, &num) != 0) {
+            kprintf("gpt part not found: %s\n", argv[2]);
+            return -1;
+        }
+        kprintf("GPT[%s]: start=%u blks=%u\n", argv[2], start, num);
+        return 0;
+    }
+    kprintf("usage: gpt [write|info|find <name>]\n");
+    return -1;
+}
+
+static int cmd_sparse(int argc, const char *const argv[])
+{
+    uint32_t out_b = 0U;
+
+    if (argc < 3) {
+        kprintf("usage: sparse info <addr>|ram <src> <dst> <max>|mmc <src> <lba> <max_lbas>\n");
+        return -1;
+    }
+    if (strcmp(argv[1], "info") == 0) {
+        return sparse_inspect(strtoul(argv[2], NULL, 16));
+    } else if (strcmp(argv[1], "ram") == 0 && argc >= 5) {
+        uint32_t src = strtoul(argv[2], NULL, 16);
+        uint32_t dst = strtoul(argv[3], NULL, 16);
+        uint32_t max_b = strtoul(argv[4], NULL, 16);
+        if (sparse_unpack_ram(src, dst, max_b, &out_b) != 0) {
+            kprintf("sparse ram unpack failed\n");
+            return -1;
+        }
+        kprintf("sparse ram ok: 0x%08x (%u bytes)\n", dst, out_b);
+        return 0;
+    } else if (strcmp(argv[1], "mmc") == 0 && argc >= 5) {
+        uint32_t src = strtoul(argv[2], NULL, 16);
+        uint32_t lba = strtoul(argv[3], NULL, 0);
+        uint32_t max_l = strtoul(argv[4], NULL, 0);
+        if (sparse_write_mmc(src, lba, max_l, &out_b) != 0) {
+            kprintf("sparse mmc write failed\n");
+            return -1;
+        }
+        kprintf("sparse mmc ok: lba=%u (%u bytes)\n", lba, out_b);
+        return 0;
+    }
+    return -1;
+}
+
+static int cmd_bcb(int argc, const char *const argv[])
+{
+    uint32_t lba;
+
+    if (argc < 3) {
+        kprintf("usage: bcb read <lba>|set <lba> <cmd> [recovery]|clr <lba>\n");
+        return -1;
+    }
+    lba = strtoul(argv[2], NULL, 0);
+    if (strcmp(argv[1], "read") == 0) {
+        return bcb_dump(lba);
+    } else if (strcmp(argv[1], "set") == 0 && argc >= 4) {
+        const char *rec = (argc >= 5) ? argv[4] : NULL;
+        if (bcb_set(lba, argv[3], rec) != 0) {
+            kprintf("bcb set failed\n");
+            return -1;
+        }
+        kprintf("BCB written @ lba=%u cmd=%s\n", lba, argv[3]);
+        return 0;
+    } else if (strcmp(argv[1], "clr") == 0) {
+        if (bcb_clear(lba) != 0) return -1;
+        kprintf("BCB cleared @ lba=%u\n", lba);
+        return 0;
+    }
+    return -1;
+}
+
+static int cmd_osd(int argc, const char *const argv[])
+{
+    if (argc < 2) {
+        kprintf("usage: osd create [fb] <w> <h>|pixel <x> <y> <argb>|rect <x> <y> <w> <h> <argb>|progress <pct>\n");
+        return -1;
+    }
+    if (strcmp(argv[1], "create") == 0 && argc >= 4) {
+        uint32_t fb = (argc >= 5) ? strtoul(argv[2], NULL, 16) : (uint32_t)MT5867_BOOTLOGO_BUF_PHYS;
+        uint32_t w = strtoul(argv[(argc >= 5) ? 3 : 2], NULL, 0);
+        uint32_t h = strtoul(argv[(argc >= 5) ? 4 : 3], NULL, 0);
+        return mt5867_osd_create(fb, w, h);
+    } else if (strcmp(argv[1], "pixel") == 0 && argc >= 5) {
+        return mt5867_osd_draw_pixel(strtoul(argv[2], NULL, 0),
+                                     strtoul(argv[3], NULL, 0),
+                                     strtoul(argv[4], NULL, 16));
+    } else if (strcmp(argv[1], "rect") == 0 && argc >= 7) {
+        return mt5867_osd_draw_rect(strtoul(argv[2], NULL, 0),
+                                    strtoul(argv[3], NULL, 0),
+                                    strtoul(argv[4], NULL, 0),
+                                    strtoul(argv[5], NULL, 0),
+                                    strtoul(argv[6], NULL, 16));
+    } else if (strcmp(argv[1], "progress") == 0 && argc >= 3) {
+        return mt5867_osd_draw_progress(strtoul(argv[2], NULL, 0));
+    }
+    return -1;
+}
+
+static int cmd_logo(int argc, const char *const argv[])
+{
+    uint32_t addr, max_l = 0U;
+    if (argc < 2) {
+        kprintf("usage: logo <addr> [max_len]\n");
+        return -1;
+    }
+    addr = strtoul(argv[1], NULL, 16);
+    if (argc >= 3) max_l = strtoul(argv[2], NULL, 0);
+    return mt5867_jpeg_inspect(addr, max_l);
+}
+
+static int cmd_ext4mount(int argc, const char *const argv[])
+{
+    uint32_t lba = (argc >= 2) ? strtoul(argv[1], NULL, 0) : 0U;
+    return ext4_mount(lba);
+}
+
+static int cmd_ext4ls(int argc, const char *const argv[])
+{
+    return ext4_ls((argc >= 2) ? argv[1] : "/");
+}
+
+static int cmd_ext4size(int argc, const char *const argv[])
+{
+    uint32_t sz = 0U;
+    char sz_buf[16];
+    if (argc < 2) return -1;
+    if (ext4_filesize(argv[1], &sz) != 0) {
+        kprintf("ext4size: not found: %s\n", argv[1]);
+        return -1;
+    }
+    ksnprintf(sz_buf, sizeof(sz_buf), "0x%x", sz);
+    (void)env_set("filesize", sz_buf);
+    kprintf("ext4size %s = %u bytes\n", argv[1], sz);
+    return 0;
+}
+
+static int cmd_ext4load(int argc, const char *const argv[])
+{
+    uint32_t dst, max_b = 0U, got = 0U;
+    char sz_buf[16];
+
+    if (argc < 3) {
+        kprintf("usage: ext4load <addr> <path> [max_bytes]\n");
+        return -1;
+    }
+    dst = strtoul(argv[1], NULL, 16);
+    if (argc >= 4) max_b = strtoul(argv[3], NULL, 0);
+    if (ext4_load(argv[2], dst, max_b, &got) != 0) {
+        return -1;
+    }
+    ksnprintf(sz_buf, sizeof(sz_buf), "0x%x", got);
+    (void)env_set("filesize", sz_buf);
+    return 0;
+}
+
+static int cmd_ac(int argc, const char *const argv[])
+{
+    if (argc < 2) {
+        kprintf("usage: ac <key> [val]\n");
+        return -1;
+    }
+    if (env_bootargs_add(argv[1], (argc >= 3) ? argv[2] : NULL) != 0) {
+        return -1;
+    }
+    kprintf("bootargs=%s\n", env_get("bootargs"));
+    return 0;
+}
+
+static int cmd_dc(int argc, const char *const argv[])
+{
+    if (argc < 2) {
+        kprintf("usage: dc <key>\n");
+        return -1;
+    }
+    if (env_bootargs_del(argv[1]) != 0) {
+        return -1;
+    }
+    kprintf("bootargs=%s\n", env_get("bootargs"));
     return 0;
 }
 
@@ -741,10 +1128,60 @@ static int cmd_run(int argc, const char *const argv[])
     return shell_run_line(val);
 }
 
+static int cmd_source(int argc, const char *const argv[])
+{
+    const char *p;
+    uint32_t addr, max_len = 8192U, off = 0U, executed = 0U;
+    char line[CONFIG_SYS_CBSIZE];
+
+    if (argc < 2) {
+        kprintf("usage: source <addr> [max_len]\n");
+        return -1;
+    }
+    addr = strtoul(argv[1], NULL, 16);
+    if (argc >= 3) max_len = strtoul(argv[2], NULL, 0);
+    p = (const char *)(uintptr_t)addr;
+
+    while (off < max_len && p[off] != '\0' && !g_should_quit) {
+        size_t len = 0U;
+        while (off < max_len && p[off] != '\0' && p[off] != '\n' && p[off] != '\r') {
+            if (len + 1U < sizeof(line)) {
+                line[len++] = p[off];
+            }
+            off++;
+        }
+        while (off < max_len && (p[off] == '\n' || p[off] == '\r')) {
+            off++;
+        }
+        line[len] = '\0';
+        if (line[0] == '%') {
+            break;
+        }
+        if (line[0] == '\0' || line[0] == '#') {
+            continue;
+        }
+        (void)shell_run_line(line);
+        executed++;
+    }
+    kprintf("source @ 0x%08x: %u line(s) run\n", addr, executed);
+    return 0;
+}
+
 static int cmd_bootinfo(int argc, const char *const argv[])
 {
     uint32_t addr = (argc >= 2) ? strtoul(argv[1], NULL, 16) : (uint32_t)MT5867_KERNEL_LOAD_ADDR;
     return android_boot_inspect(addr);
+}
+
+static int cmd_mbootinfo(int argc, const char *const argv[])
+{
+    uint32_t addr;
+    if (argc < 2) {
+        kprintf("usage: mbootinfo <addr>\n");
+        return -1;
+    }
+    addr = strtoul(argv[1], NULL, 16);
+    return mboot_hdr_inspect(addr);
 }
 
 static int cmd_bootm(int argc, const char *const argv[])
@@ -766,10 +1203,22 @@ static int cmd_go(int argc, const char *const argv[])
 
 static int cmd_fdt(int argc, const char *const argv[])
 {
-    uint32_t addr;
-    if (argc < 2) return -1;
-    addr = strtoul(argv[1], NULL, 16);
-    return fdt_inspect(addr);
+    if (argc < 2) {
+        kprintf("usage: fdt <addr>|info <addr>|ls <addr>|patch <addr> [cap] [ird_s] [ird_e]\n");
+        return -1;
+    }
+    if (strcmp(argv[1], "info") == 0 && argc >= 3) {
+        return fdt_inspect(strtoul(argv[2], NULL, 16));
+    } else if (strcmp(argv[1], "ls") == 0 && argc >= 3) {
+        return fdt_ls(strtoul(argv[2], NULL, 16));
+    } else if (strcmp(argv[1], "patch") == 0 && argc >= 3) {
+        uint32_t addr = strtoul(argv[2], NULL, 16);
+        uint32_t cap = (argc >= 4) ? strtoul(argv[3], NULL, 16) : 0x10000U;
+        uint32_t ird_s = (argc >= 5) ? strtoul(argv[4], NULL, 16) : 0U;
+        uint32_t ird_e = (argc >= 6) ? strtoul(argv[5], NULL, 16) : 0U;
+        return fdt_patch_chosen(addr, cap, env_get("bootargs"), ird_s, ird_e);
+    }
+    return fdt_inspect(strtoul(argv[1], NULL, 16));
 }
 
 static int cmd_bootflag(int argc, const char *const argv[])
@@ -804,47 +1253,72 @@ static int cmd_quit(int argc, const char *const argv[])
 }
 
 static const shell_cmd_t g_cmds[] = {
-    { "help",     cmd_help,     "List commands" },
-    { "version",  cmd_version,  "Show version" },
-    { "bdinfo",   cmd_bdinfo,   "Board info" },
-    { "memmap",   cmd_memmap,   "MIU0 memory map" },
-    { "cpuinfo",  cmd_cpuinfo,  "CP15 CPU registers" },
-    { "heap",     cmd_heap,     "Heap stats or 'test'" },
-    { "timer",    cmd_timer,    "PIU Timer1 read or 'rst'" },
-    { "udelay",   cmd_udelay,   "Microsecond delay" },
-    { "sleep",    cmd_sleep,    "Millisecond delay" },
-    { "wdt",      cmd_wdt,      "Watchdog control" },
-    { "reset",    cmd_reset,    "Software chip reset" },
-    { "riu",      cmd_riu,      "RIU r8/r16/w8/w16/bit" },
-    { "gpio",     cmd_gpio,     "GPIO inp/get/out" },
-    { "i2c",      cmd_i2c,      "SW-I2C cfg/probe/read/write" },
-    { "sar",      cmd_sar,      "SAR ADC read" },
-    { "emac",     cmd_emac,     "EMAC0 dump/init/ring/tx/phy_w" },
-    { "ping",     cmd_ping,     "ICMP ping <ip>" },
-    { "tftpboot", cmd_tftpboot, "TFTP download <addr> <file>" },
-    { "fcie",     cmd_fcie,     "FCIE dump/init/info/reset/mask/en/dis" },
-    { "mmc",      cmd_mmc,      "MMC info/init/part/ramdisk/read/write/read.p/write.p" },
-    { "lz4",      cmd_lz4,      "LZ4 decompress: lz4 -d <src> <slen> <dst> <dlen>" },
-    { "loadx",    cmd_loadx,    "XMODEM-CRC receive over UART0" },
-    { "md",       cmd_md,       "Memory dump" },
-    { "mw",       cmd_mw,       "Memory write" },
-    { "cp",       cmd_cp,       "Memory copy" },
-    { "cmp",      cmd_cmp,      "Memory compare" },
-    { "mtest",    cmd_mtest,    "RAM read/write test" },
-    { "crc32",    cmd_crc32,    "CRC32 checksum" },
-    { "printenv", cmd_printenv, "Print environment" },
-    { "setenv",   cmd_setenv,   "Set/delete variable" },
-    { "saveenv",  cmd_saveenv,  "Save environment to RAM addr" },
-    { "loadenv",  cmd_loadenv,  "Load environment from RAM addr" },
-    { "run",      cmd_run,      "Run env command string" },
-    { "bootinfo", cmd_bootinfo, "Inspect Android boot header" },
-    { "bootm",    cmd_bootm,    "Unpack & boot Android image (add -n for dry-run)" },
-    { "go",       cmd_go,       "Jump to ARM32 payload" },
-    { "fdt",      cmd_fdt,      "Inspect DT_TABLE / FDT" },
-    { "bootflag", cmd_bootflag, "Read wakeup flag" },
-    { "uartoff",  cmd_uartoff,  "Disable UART pad mux" },
-    { "optee",    cmd_optee,    "OP-TEE stub status" },
-    { "quit",     cmd_quit,     "Halt loop" },
+    { "help",      cmd_help,      "List commands" },
+    { "version",   cmd_version,   "Show version" },
+    { "bdinfo",    cmd_bdinfo,    "Board info" },
+    { "memmap",    cmd_memmap,    "MIU0 MMAP_MI memory map" },
+    { "get_mmap",  cmd_get_mmap,  "Lookup MMAP_MI region" },
+    { "m2e",       cmd_m2e,       "Export MMAP_MI region to env" },
+    { "miu",       cmd_miu,       "MIU0 regs or 'flush'" },
+    { "clk",       cmd_clk,       "ChipID / CLKGEN / CHIPTOP dump" },
+    { "chipid",    cmd_clk,       "Alias for clk" },
+    { "pm",        cmd_pm,        "PM / STR / wakeup status or 'pm51'" },
+    { "checkstr",  cmd_checkstr,  "Validate STR resume header" },
+    { "dcache",    cmd_dcache,    "D-cache + MIU pipe clean|inv <addr> <len>" },
+    { "cpuinfo",   cmd_cpuinfo,   "CP15 CPU registers" },
+    { "psci",      cmd_psci,      "PSCI SMC call [fid] [a1..a3]" },
+    { "heap",      cmd_heap,      "Heap stats or 'test'" },
+    { "timer",     cmd_timer,     "PIU Timer1 read or 'rst'" },
+    { "udelay",    cmd_udelay,    "Microsecond delay" },
+    { "sleep",     cmd_sleep,     "Millisecond delay" },
+    { "wdt",       cmd_wdt,       "Watchdog control" },
+    { "reset",     cmd_reset,     "Software chip reset" },
+    { "riu",       cmd_riu,       "RIU r8/r16/w8/w16/bit" },
+    { "gpio",      cmd_gpio,      "GPIO inp/get/out" },
+    { "i2c",       cmd_i2c,       "SW-I2C cfg/probe/read/write" },
+    { "sar",       cmd_sar,       "SAR ADC read" },
+    { "ir",        cmd_ir,        "IR controller status" },
+    { "pwm",       cmd_pwm,       "PWM status or set <ch> <per> <duty>" },
+    { "emac",      cmd_emac,      "EMAC0 dump/edump/autoneg/ebist/init/ring/tx/phy_w" },
+    { "dhcp",      cmd_dhcp,      "DHCP lease acquisition" },
+    { "ping",      cmd_ping,      "ICMP ping <ip>" },
+    { "tftpboot",  cmd_tftpboot,  "TFTP download <addr> <file>" },
+    { "fcie",      cmd_fcie,      "FCIE dump/init/info/extcsd/switch/cifd/reset" },
+    { "mmc",       cmd_mmc,       "MMC info/init/part/ramdisk/read/write/read.p/write.p/erase.p" },
+    { "gpt",       cmd_gpt,       "EFI GPT write/info/find" },
+    { "sparse",    cmd_sparse,    "Android sparse info/ram/mmc" },
+    { "bcb",       cmd_bcb,       "Android BCB read/set/clr" },
+    { "ext4mount", cmd_ext4mount, "Mount ext2/ext4 partition at <lba>" },
+    { "ext4ls",    cmd_ext4ls,    "List ext2/ext4 directory" },
+    { "ext4size",  cmd_ext4size,  "Query ext2/ext4 file size" },
+    { "ext4load",  cmd_ext4load,  "Load ext2/ext4 file to RAM" },
+    { "osd",       cmd_osd,       "OSD ARGB8888 create/pixel/rect/progress" },
+    { "logo",      cmd_logo,      "Inspect JPEG/JFIF bootlogo" },
+    { "lz4",       cmd_lz4,       "LZ4 decompress: lz4 -d <src> <slen> <dst> <dlen>" },
+    { "loadx",     cmd_loadx,     "XMODEM-CRC receive over UART0" },
+    { "md",        cmd_md,        "Memory dump" },
+    { "mw",        cmd_mw,        "Memory write" },
+    { "cp",        cmd_cp,        "Memory copy" },
+    { "cmp",       cmd_cmp,       "Memory compare" },
+    { "mtest",     cmd_mtest,     "RAM read/write test" },
+    { "crc32",     cmd_crc32,     "CRC32 checksum" },
+    { "printenv",  cmd_printenv,  "Print environment" },
+    { "setenv",    cmd_setenv,    "Set/delete variable" },
+    { "saveenv",   cmd_saveenv,   "Save environment to RAM addr" },
+    { "loadenv",   cmd_loadenv,   "Load environment from RAM addr" },
+    { "ac",        cmd_ac,        "Add/replace bootargs key [val]" },
+    { "dc",        cmd_dc,        "Delete bootargs key" },
+    { "run",       cmd_run,       "Run env command string" },
+    { "source",    cmd_source,    "Run newline script from RAM <addr>" },
+    { "bootinfo",  cmd_bootinfo,  "Inspect Android boot header" },
+    { "mbootinfo", cmd_mbootinfo, "Inspect MBOOT chunk header" },
+    { "bootm",     cmd_bootm,     "Unpack & boot Android image (add -n for dry-run)" },
+    { "go",        cmd_go,        "Jump to ARM32 payload" },
+    { "fdt",       cmd_fdt,       "Inspect/list/patch DT_TABLE or FDT" },
+    { "bootflag",  cmd_bootflag,  "Read wakeup flag" },
+    { "uartoff",   cmd_uartoff,   "Disable UART pad mux" },
+    { "optee",     cmd_optee,     "OP-TEE stub status" },
+    { "quit",      cmd_quit,      "Halt loop" },
 };
 
 static int cmd_help(int argc, const char *const argv[])

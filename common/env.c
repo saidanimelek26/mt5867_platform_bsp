@@ -149,6 +149,88 @@ int env_set(const char *name, const char *val)
     return 0;
 }
 
+static int token_matches_key(const char *tok, size_t tlen, const char *key, size_t klen)
+{
+    if (tlen == klen && strncmp(tok, key, klen) == 0) {
+        return 1;
+    }
+    if (tlen > klen && strncmp(tok, key, klen) == 0 && tok[klen] == '=') {
+        return 1;
+    }
+    return 0;
+}
+
+int env_bootargs_del(const char *key)
+{
+    const char *cur = env_get("bootargs");
+    char out[512];
+    size_t klen, pos = 0U;
+
+    if (!key || key[0] == '\0' || !cur) {
+        return -1;
+    }
+    klen = strlen(key);
+    while (*cur != '\0') {
+        const char *tok;
+        size_t tlen = 0U;
+        while (*cur == ' ' || *cur == '\t') cur++;
+        if (*cur == '\0') break;
+        tok = cur;
+        while (*cur != '\0' && *cur != ' ' && *cur != '\t') {
+            cur++;
+            tlen++;
+        }
+        if (!token_matches_key(tok, tlen, key, klen)) {
+            if (pos > 0U && pos + 1U < sizeof(out)) {
+                out[pos++] = ' ';
+            }
+            if (pos + tlen < sizeof(out)) {
+                memcpy(&out[pos], tok, tlen);
+                pos += tlen;
+            }
+        }
+    }
+    out[pos] = '\0';
+    return env_set("bootargs", out);
+}
+
+int env_bootargs_add(const char *key, const char *val)
+{
+    char out[512];
+    const char *cur;
+    size_t pos = 0U, klen, vlen;
+
+    if (!key || key[0] == '\0') {
+        return -1;
+    }
+    (void)env_bootargs_del(key);
+    cur = env_get("bootargs");
+    if (cur && cur[0] != '\0') {
+        size_t clen = strlen(cur);
+        if (clen >= sizeof(out) - 2U) clen = sizeof(out) - 2U;
+        memcpy(out, cur, clen);
+        pos = clen;
+        out[pos++] = ' ';
+    }
+    klen = strlen(key);
+    if (pos + klen + 1U >= sizeof(out)) {
+        return -1;
+    }
+    memcpy(&out[pos], key, klen);
+    pos += klen;
+    if (val && val[0] != '\0') {
+        vlen = strlen(val);
+        if (pos + 1U + vlen + 1U >= sizeof(out)) {
+            return -1;
+        }
+        out[pos++] = '=';
+        memcpy(&out[pos], val, vlen);
+        pos += vlen;
+    }
+    out[pos] = '\0';
+    return env_set("bootargs", out);
+}
+
 void env_print_all(void)
 {
     size_t off = 0U;

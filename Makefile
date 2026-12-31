@@ -10,20 +10,30 @@ LDFLAGS := -T board/mt5867/mt5867.lds -nostdlib -Wl,--build-id=none
 
 SRCS := arch/arm/start.S \
         board/mt5867/mt5867_gic.c \
+        board/mt5867/mt5867_except.c \
         board/mt5867/mt5867_timer.c \
         board/mt5867/mt5867_mmu.c \
         drivers/mt5867_uart.c \
+        drivers/mt5867_clk.c \
+        drivers/mt5867_pm.c \
+        drivers/mt5867_miu.c \
         drivers/mt5867_gpio.c \
         drivers/mt5867_i2c.c \
         drivers/mt5867_sar.c \
         drivers/mt5867_emac.c \
         drivers/mt5867_fcie.c \
+        drivers/mt5867_osd.c \
+        drivers/mt5867_ir_pwm.c \
         lib/libc.c \
         lib/crc32.c \
         lib/lz4.c \
         lib/malloc.c \
         common/env.c \
         common/mmc.c \
+        common/gpt.c \
+        common/sparse.c \
+        common/bcb.c \
+        common/ext4.c \
         common/net.c \
         common/xmodem.c \
         common/image.c \

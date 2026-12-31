@@ -14,13 +14,13 @@ _start:
     ldr     pc, _irq
     ldr     pc, _fiq
 
-_undefined_instruction: .word hang_handler
-_software_interrupt:    .word hang_handler
-_prefetch_abort:        .word hang_handler
-_data_abort:            .word hang_handler
-_not_used:              .word hang_handler
-_irq:                   .word hang_handler
-_fiq:                   .word hang_handler
+_undefined_instruction: .word vec_undef
+_software_interrupt:    .word vec_swi
+_prefetch_abort:        .word vec_pabt
+_data_abort:            .word vec_dabt
+_not_used:              .word vec_unused
+_irq:                   .word vec_irq
+_fiq:                   .word vec_fiq
 
     .word   0x12345678
 
@@ -66,9 +66,34 @@ reset:
     mov     r0, #0
     bl      mt5867_board_init_f
 
-hang_handler:
+.macro EXC_STUB name, id
+\name:
+    ldr     sp, .L_exc_sp
+    sub     sp, sp, #72
+    stmia   sp, {r0-r12}
+    str     sp, [sp, #52]
+    str     lr, [sp, #56]
+    mov     r2, pc
+    str     r2, [sp, #60]
+    mrs     r2, cpsr
+    str     r2, [sp, #64]
+    mrs     r2, spsr
+    str     r2, [sp, #68]
+    mov     r0, #\id
+    mov     r1, sp
+    bl      mt5867_exception_dump
+1:
     wfi
-    b       hang_handler
+    b       1b
+.endm
+
+    EXC_STUB vec_undef,  0
+    EXC_STUB vec_swi,    1
+    EXC_STUB vec_pabt,   2
+    EXC_STUB vec_dabt,   3
+    EXC_STUB vec_unused, 4
+    EXC_STUB vec_irq,    5
+    EXC_STUB vec_fiq,    6
 
     .global set_irq_stack
 set_irq_stack:
@@ -136,6 +161,52 @@ dcache_invalidate_enable:
     isb     sy
     bx      lr
 
+    .global dcache_clean_range
+dcache_clean_range:
+    mrc     p15, 1, r3, c0, c0, 0
+    and     r3, r3, #7
+    mov     r2, #16
+    lsl     r2, r2, r3
+    sub     r3, r2, #1
+    bic     r0, r0, r3
+1:
+    mcr     p15, 0, r0, c7, c14, 1      /* DCCIMVAC */
+    add     r0, r0, r2
+    cmp     r0, r1
+    blo     1b
+    dsb     sy
+    bx      lr
+
+    .global dcache_inv_range
+dcache_inv_range:
+    mrc     p15, 1, r3, c0, c0, 0
+    and     r3, r3, #7
+    mov     r2, #16
+    lsl     r2, r2, r3
+    sub     r3, r2, #1
+    tst     r0, r3
+    bic     r0, r0, r3
+    mcrne   p15, 0, r0, c7, c14, 1
+1:
+    mcr     p15, 0, r0, c7, c6, 1       /* DCIMVAC */
+    add     r0, r0, r2
+    cmp     r0, r1
+    blo     1b
+    dsb     sy
+    bx      lr
+
+    .global mmu_enable_l1
+mmu_enable_l1:
+    mov     r1, #0x3f                   /* domains 0..2 manager */
+    mcr     p15, 0, r1, c3, c0, 0       /* DACR */
+    mcr     p15, 0, r0, c2, c0, 0       /* TTBR0 */
+    mrc     p15, 0, r1, c1, c0, 0
+    orr     r1, r1, #0x1000             /* I */
+    orr     r1, r1, #0x0001             /* M */
+    mcr     p15, 0, r1, c1, c0, 0
+    isb     sy
+    bx      lr
+
     .global cpu_read_midr
 cpu_read_midr:
     mrc     p15, 0, r0, c0, c0, 0
@@ -151,11 +222,65 @@ cpu_read_sctlr:
     mrc     p15, 0, r0, c1, c0, 0
     bx      lr
 
+    .global cpu_read_dfsr
+cpu_read_dfsr:
+    mrc     p15, 0, r0, c5, c0, 0
+    bx      lr
+
+    .global cpu_read_dfar
+cpu_read_dfar:
+    mrc     p15, 0, r0, c6, c0, 0
+    bx      lr
+
+    .global cpu_read_ifsr
+cpu_read_ifsr:
+    mrc     p15, 0, r0, c5, c0, 1
+    bx      lr
+
+    .global cpu_read_ifar
+cpu_read_ifar:
+    mrc     p15, 0, r0, c6, c0, 2
+    bx      lr
+
     .global cpu_read_cpsr
 cpu_read_cpsr:
     mrs     r0, cpsr
     bx      lr
 
+    .arch_extension sec
+    .global psci_smc_call
+psci_smc_call:
+    smc     #0
+    bx      lr
+
+    .global __aeabi_uidiv
+    .global __aeabi_uidivmod
+__aeabi_uidiv:
+__aeabi_uidivmod:
+    cmp     r1, #0
+    bxeq    lr
+    mov     r2, #0
+    mov     r3, #0
+    mov     ip, #32
+1:
+    lsl     r2, r2, #1
+    adds    r0, r0, r0
+    adcs    r3, r3, r3
+    bcs     2f
+    cmp     r3, r1
+    blo     3f
+2:
+    sub     r3, r3, r1
+    add     r2, r2, #1
+3:
+    subs    ip, ip, #1
+    bne     1b
+    mov     r0, r2
+    mov     r1, r3
+    bx      lr
+
     .balign 4
 .L_init_sp:
     .word   0x29700780
+.L_exc_sp:
+    .word   0x296e0780

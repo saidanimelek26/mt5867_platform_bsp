@@ -24,6 +24,7 @@ int                         mmc_read(uint32_t lba, uint32_t count, void *buf);
 int                         mmc_write(uint32_t lba, uint32_t count, const void *buf);
 int                         mmc_read_part(const char *name, uint32_t offset, uint32_t len, void *buf);
 int                         mmc_write_part(const char *name, uint32_t offset, uint32_t len, const void *buf);
+int                         mmc_erase_part(const char *name, uint32_t blocks);
 void                        mmc_print_parts(void);
 
 #endif /* MT5867_MMC_H */

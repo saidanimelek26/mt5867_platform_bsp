@@ -137,6 +137,28 @@ int mmc_write_part(const char *name, uint32_t offset, uint32_t len, const void *
     return mmc_write(start_lba + (offset >> 9), blk_cnt, buf);
 }
 
+int mmc_erase_part(const char *name, uint32_t blocks)
+{
+    uint32_t start_lba = 0U, max_blks, i;
+    const mt5867_part_entry_t *p = mmc_find_part(name, &start_lba);
+    uint8_t zero[MMC_BLOCK_SIZE];
+
+    if (!p) {
+        return -1;
+    }
+    max_blks = p->size_bytes >> 9;
+    if (blocks == 0U || blocks > max_blks) {
+        blocks = max_blks;
+    }
+    memset(zero, 0, sizeof(zero));
+    for (i = 0U; i < blocks; ++i) {
+        if (mmc_write(start_lba + i, 1U, zero) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 void mmc_print_parts(void)
 {
     size_t i;

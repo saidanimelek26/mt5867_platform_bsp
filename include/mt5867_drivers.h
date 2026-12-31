@@ -26,6 +26,7 @@ typedef struct {
 extern mt5867_gd_t g_gd;
 
 void     mt5867_gic_init(void);
+void     mt5867_exception_dump(uint32_t exc_id, const uint32_t *regs);
 
 int      mt5867_timer_init(void);
 void     mt5867_timer1_init(void);
@@ -54,6 +55,21 @@ size_t   mt5867_serial_readline(char *buf, size_t max_len);
 void     mt5867_serial_disable_pad(void);
 int      kprintf(const char *fmt, ...);
 
+void     mt5867_miu_flush_pipe(void);
+void     mt5867_dma_sync_to_dev(uint32_t addr, uint32_t len);
+void     mt5867_dma_sync_from_dev(uint32_t addr, uint32_t len);
+uint16_t mt5867_get_chip_id(void);
+uint8_t  mt5867_get_chip_ver(void);
+uint8_t  mt5867_get_chip_rev(void);
+void     mt5867_clk_dump(void);
+void     mt5867_emac_ephy_hw_init(void);
+
+uint16_t mt5867_str_get_flag(void);
+int      mt5867_str_check(uint32_t *out_resume_entry);
+uint8_t  mt5867_wakeup_get_src(void);
+void     mt5867_pm51_set_enable(void);
+void     mt5867_pm_dump(void);
+
 uint8_t  mt5867_sar_get_adc(uint32_t ch);
 
 int      mt5867_gpio_set_input(uint32_t pin);
@@ -73,34 +89,60 @@ void     mt5867_emac_get_mac_addr(uint8_t out_mac[6]);
 void     mt5867_emac_mdio_enable(void);
 int      mt5867_emac_phy_read(uint8_t phy_addr, uint8_t reg, uint16_t *out_val);
 int      mt5867_emac_phy_write(uint8_t phy_addr, uint8_t reg, uint16_t val);
+int      mt5867_emac_phy_autoneg(uint8_t phy_addr, uint32_t *speed_mbps, int *full_duplex);
 void     mt5867_emac_init_regs(uint32_t rbqp_phys, const uint8_t mac[6], int loopback);
 int      mt5867_emac_ring_init(uint32_t mem_base, const uint8_t mac[6], int loopback);
 int      mt5867_emac_is_up(void);
 int      mt5867_emac_tx_submit(uint32_t buf_phys, uint32_t len);
 int      mt5867_emac_send(const void *frame, uint32_t len);
 int      mt5867_emac_recv(void *out_frame, uint32_t max_len);
+int      mt5867_emac_bist(uint32_t count);
 void     mt5867_emac_dump(uint8_t phy_addr);
+void     mt5867_emac_dump_full(uint8_t phy_addr);
 
 uint16_t mt5867_fcie_read_reg(uint32_t off);
 void     mt5867_fcie_mask_ctrl_bits(void);
 void     mt5867_fcie_set_mode_bits(int enable);
 void     mt5867_fcie_clear_events(void);
 int      mt5867_fcie_reset(void);
+int      mt5867_fcie_cifd_read(uint8_t *buf, uint32_t bytes);
+int      mt5867_fcie_cifd_write(const uint8_t *buf, uint32_t bytes);
 int      mt5867_fcie_send_cmd(uint16_t sd_mode, uint16_t sd_ctrl, uint32_t arg,
                               uint8_t cmd_idx, uint8_t rsp_bytes, uint8_t *rsp_buf);
+int      mt5867_fcie_read_ext_csd(uint8_t out_ext_csd[512]);
+int      mt5867_fcie_switch(uint8_t index, uint8_t value);
 int      mt5867_fcie_card_init(uint32_t *out_blocks);
 int      mt5867_fcie_read_blocks(uint32_t lba, uint32_t count, void *buf);
 int      mt5867_fcie_write_blocks(uint32_t lba, uint32_t count, const void *buf);
 void     mt5867_fcie_print_card_info(void);
 
+int      mt5867_osd_create(uint32_t fb_addr, uint32_t width, uint32_t height);
+int      mt5867_osd_draw_pixel(uint32_t x, uint32_t y, uint32_t argb);
+int      mt5867_osd_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb);
+int      mt5867_osd_draw_progress(uint32_t pct);
+int      mt5867_jpeg_inspect(uint32_t addr, uint32_t max_len);
+
+int      mt5867_ir_read_key(uint8_t *out_key);
+void     mt5867_ir_dump(void);
+int      mt5867_pwm_config(uint32_t ch, uint16_t period, uint16_t duty);
+void     mt5867_pwm_dump(uint32_t ch);
+
 void     mt5867_mmu_build_l1_table(uint32_t *ttb, uint32_t reloc_base,
                                    uint32_t dram_base, uint32_t dram_size);
 void     set_irq_stack(uint32_t sp_irq);
 void     dcache_invalidate_enable(void);
+void     dcache_clean_range(uint32_t start, uint32_t end);
+void     dcache_inv_range(uint32_t start, uint32_t end);
+void     mmu_enable_l1(uint32_t ttb_addr);
 uint32_t cpu_read_midr(void);
 uint32_t cpu_read_mpidr(void);
 uint32_t cpu_read_sctlr(void);
+uint32_t cpu_read_dfsr(void);
+uint32_t cpu_read_dfar(void);
+uint32_t cpu_read_ifsr(void);
+uint32_t cpu_read_ifar(void);
 uint32_t cpu_read_cpsr(void);
+uint32_t psci_smc_call(uint32_t fid, uint32_t a1, uint32_t a2, uint32_t a3);
 void     relocate_apply_table(uint32_t rel_start, uint32_t rel_end,
                               uint32_t dynsym_addr, uint32_t link_base,
                               uint32_t load_base);

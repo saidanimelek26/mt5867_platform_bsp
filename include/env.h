@@ -8,6 +8,8 @@ void        env_init_defaults(void);
 const char *env_get(const char *name);
 int         env_set(const char *name, const char *val);
 int         env_del(const char *name);
+int         env_bootargs_add(const char *key, const char *val);
+int         env_bootargs_del(const char *key);
 void        env_print_all(void);
 int         env_save(uint32_t dst_addr);
 int         env_load(uint32_t src_addr);
